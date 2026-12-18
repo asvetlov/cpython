@@ -33,6 +33,38 @@ extern "C" {
 #  define Py_pymethodobjects_MAXFREELIST 20
 #  define Py_tracebacks_MAXFREELIST 8
 
+// Size class freelists: not in the free-threaded build (per-kind mimalloc
+// heaps) nor on 32-bit (no ob_flags).
+#if !defined(Py_GIL_DISABLED) && SIZEOF_VOID_P > 4
+#  define _Py_SIZED_FREELISTS 1
+#endif
+// Classes are 16 bytes apart up to 512 bytes, then Py_SIZED_FREELIST_STEPS
+// per doubling up to Py_SIZED_FREELIST_MAXSIZE, a power of two.
+#  define Py_SIZED_FREELIST_ALIGN 16
+#  define Py_SIZED_FREELIST_MINSIZE 32
+#  define Py_SIZED_FREELIST_LINEAR_MAX 512
+#  ifndef Py_SIZED_FREELIST_LOG2_STEPS
+#    define Py_SIZED_FREELIST_LOG2_STEPS 2
+#  endif
+#  define Py_SIZED_FREELIST_STEPS (1 << Py_SIZED_FREELIST_LOG2_STEPS)
+#  ifndef Py_SIZED_FREELIST_MAXSIZE
+#    define Py_SIZED_FREELIST_MAXSIZE 512
+#  endif
+#  define Py_SIZED_FREELIST_LINEAR_CLASSES \
+    ((Py_SIZED_FREELIST_LINEAR_MAX - Py_SIZED_FREELIST_MINSIZE) \
+     / Py_SIZED_FREELIST_ALIGN + 1)
+#  define Py_SIZED_FREELIST_DOUBLINGS \
+    ((Py_SIZED_FREELIST_MAXSIZE >= 1024) + (Py_SIZED_FREELIST_MAXSIZE >= 2048) \
+     + (Py_SIZED_FREELIST_MAXSIZE >= 4096) + (Py_SIZED_FREELIST_MAXSIZE >= 8192) \
+     + (Py_SIZED_FREELIST_MAXSIZE >= 16384))
+#  define Py_SIZED_FREELIST_CLASSES \
+    (Py_SIZED_FREELIST_LINEAR_CLASSES \
+     + Py_SIZED_FREELIST_DOUBLINGS * Py_SIZED_FREELIST_STEPS)
+// Bytes kept per size class
+#  ifndef Py_sized_MAXFREELIST_BYTES
+#    define Py_sized_MAXFREELIST_BYTES (64 * 1024)
+#  endif
+
 // A generic freelist of either PyObjects or other data structures.
 struct _Py_freelist {
     // Entries are linked together using the first word of the object.
@@ -68,6 +100,7 @@ struct _Py_freelists {
     struct _Py_freelist pycmethodobject;
     struct _Py_freelist pymethodobjects;
     struct _Py_freelist tracebacks;
+    struct _Py_freelist sized[Py_SIZED_FREELIST_CLASSES];
 };
 
 #ifdef __cplusplus

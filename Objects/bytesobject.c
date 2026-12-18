@@ -14,6 +14,7 @@
 #include "pycore_long.h"          // _PyLong_DigitValue
 #include "pycore_list.h"          // _PyList_GetItemRef
 #include "pycore_object.h"        // _PyObject_GC_TRACK
+#include "pycore_object_alloc.h"  // _PyObject_MallocSized()
 #include "pycore_pymem.h"         // PYMEM_CLEANBYTE
 #include "pycore_strhex.h"        // _Py_strhex_with_sep()
 #include "pycore_unicodeobject.h" // _PyUnicode_FormatLong()
@@ -130,12 +131,13 @@ bytes_alloc(Py_ssize_t size)
     size_t alloc = PyBytesObject_SIZE + size;
 
     /* Inline PyObject_NewVar */
-    PyBytesObject *op = (PyBytesObject *)PyObject_Malloc(alloc);
+    PyBytesObject *op = _PyObject_MallocSized(&PyBytes_Type, alloc);
     if (op == NULL) {
         return PyErr_NoMemory();
     }
 
     _PyObject_InitVar(_PyVarObject_CAST(op), &PyBytes_Type, size);
+    _PyObject_SetSizeClass((PyObject *)op, alloc);
     set_ob_shash_unsafe(op, -1);
     op->ob_sval[size] = '\0';
     return (PyObject *) op;
@@ -3266,16 +3268,23 @@ _PyBytes_CheckOverflow(PyObject *self, void *addr, const char *type_name)
                              type_name, addr, size);
     }
 }
+#endif
 
 
 static void
 bytes_dealloc(PyObject *op)
 {
     PyBytesObject *self = _PyBytes_CAST(op);
+#ifdef Py_DEBUG
     _PyBytes_CheckOverflow(op, op, "bytes");
-    Py_TYPE(self)->tp_free((PyObject *)self);
-}
 #endif
+    if (PyBytes_CheckExact(op)) {
+        _PyObject_FreeObject(op);
+    }
+    else {
+        Py_TYPE(self)->tp_free((PyObject *)self);
+    }
+}
 
 
 PyTypeObject PyBytes_Type = {
@@ -3283,11 +3292,7 @@ PyTypeObject PyBytes_Type = {
     "bytes",
     PyBytesObject_SIZE,
     sizeof(char),
-#ifdef Py_DEBUG
     bytes_dealloc,                              /* tp_dealloc */
-#else
-    0,                                          /* tp_dealloc */
-#endif
     0,                                          /* tp_vectorcall_offset */
     0,                                          /* tp_getattr */
     0,                                          /* tp_setattr */
@@ -3444,7 +3449,8 @@ bytes_resize_inplace(PyObject **pv, Py_ssize_t newsize)
 #endif
     _PyReftracerTrack(v, PyRefTracer_DESTROY);
 
-    PyObject *result = PyObject_Realloc(v, PyBytesObject_SIZE + newsize);
+    size_t alloc = PyBytesObject_SIZE + newsize;
+    PyObject *result = _PyObject_ReallocSized(v, alloc);
     if (result == NULL) {
 #ifdef Py_TRACE_REFS
         _Py_AddToAllObjects(v);
@@ -3458,6 +3464,9 @@ bytes_resize_inplace(PyObject **pv, Py_ssize_t newsize)
     *pv = result;
     v = result;
     _Py_NewReferenceNoTotal(v);
+    if (PyBytes_CheckExact(v)) {
+        _PyObject_SetSizeClass(v, alloc);
+    }
     PyBytesObject *sv = (PyBytesObject *)v;
     Py_SET_SIZE(sv, newsize);
     sv->ob_sval[newsize] = '\0';

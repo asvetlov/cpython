@@ -2569,7 +2569,9 @@ _PyType_AllocNoTrack(PyTypeObject *type, Py_ssize_t nitems)
         return PyErr_NoMemory();
     }
 
-    char *alloc = _PyObject_MallocWithType(type, size + presize);
+    int sized = _PyType_FreesSized(type);
+    char *alloc = sized ? _PyObject_MallocSized(type, size + presize)
+                        : _PyObject_MallocWithType(type, size + presize);
     if (alloc == NULL) {
         return PyErr_NoMemory();
     }
@@ -2590,6 +2592,9 @@ _PyType_AllocNoTrack(PyTypeObject *type, Py_ssize_t nitems)
     }
     else {
         _PyObject_InitVar((PyVarObject *)obj, type, nitems);
+    }
+    if (sized) {
+        _PyObject_SetSizeClass(obj, size + presize);
     }
     if (type->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
         _PyObject_InitInlineValues(obj, type);
@@ -8651,7 +8656,7 @@ PyTypeObject PyBaseObject_Type = {
     object_init,                                /* tp_init */
     PyType_GenericAlloc,                        /* tp_alloc */
     object_new,                                 /* tp_new */
-    PyObject_Free,                              /* tp_free */
+    _PyObject_FreeNonGC,                        /* tp_free */
 };
 
 
@@ -9070,7 +9075,8 @@ inherit_slots(PyTypeObject *type, PyTypeObject *base)
         }
         else if ((type->tp_flags & Py_TPFLAGS_HAVE_GC) &&
                  type->tp_free == NULL &&
-                 base->tp_free == PyObject_Free) {
+                 (base->tp_free == PyObject_Free ||
+                  base->tp_free == _PyObject_FreeNonGC)) {
             /* A bit of magic to plug in the correct default
              * tp_free function when a derived class adds gc,
              * didn't define tp_free, and the base uses the
@@ -9419,7 +9425,8 @@ type_ready_inherit(PyTypeObject *type)
 
     /* Sanity check for tp_free. */
     if (_PyType_IS_GC(type) && (type->tp_flags & Py_TPFLAGS_BASETYPE) &&
-        (type->tp_free == NULL || type->tp_free == PyObject_Free))
+        (type->tp_free == NULL || type->tp_free == PyObject_Free ||
+         type->tp_free == _PyObject_FreeNonGC))
     {
         /* This base class needs to call tp_free, but doesn't have
          * one, or its tp_free is for non-gc'ed objects.

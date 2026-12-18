@@ -11,6 +11,7 @@
 #include "pycore_long.h"          // _PyLong_DigitCount
 #include "pycore_modsupport.h"    // _PyArg_NoKwnames()
 #include "pycore_object.h"        // _PyObject_GC_TRACK(), _PyDebugAllocatorStats()
+#include "pycore_object_alloc.h"  // _Py_FREELIST_GC_NEW()
 #include "pycore_pyatomic_ft_wrappers.h"
 #include "pycore_setobject.h"     // _PySet_NextEntryRef()
 #include "pycore_stackref.h"      // _Py_TryIncrefCompareStackRef()
@@ -266,12 +267,9 @@ list_new_impl(Py_ssize_t size, const int init_and_track)
     // The caller is responsible to check the size
     assert(size >= 0);
 
-    PyListObject *op = _Py_FREELIST_POP(PyListObject, lists);
+    PyListObject *op = _Py_FREELIST_GC_NEW(PyListObject, lists, &PyList_Type);
     if (op == NULL) {
-        op = PyObject_GC_New(PyListObject, &PyList_Type);
-        if (op == NULL) {
-            return NULL;
-        }
+        return NULL;
     }
 
     if (init_and_track) {
@@ -643,7 +641,7 @@ list_dealloc(PyObject *self)
         op->ob_item = NULL;
     }
     if (PyList_CheckExact(op)) {
-        _Py_FREELIST_FREE(lists, op, PyObject_GC_Del);
+        _Py_FREELIST_GC_DEL(PyListObject, lists, op);
     }
     else {
         PyObject_GC_Del(op);
@@ -4220,12 +4218,10 @@ list_iter(PyObject *seq)
         PyErr_BadInternalCall();
         return NULL;
     }
-    _PyListIterObject *it = _Py_FREELIST_POP(_PyListIterObject, list_iters);
+    _PyListIterObject *it = _Py_FREELIST_GC_NEW(_PyListIterObject, list_iters,
+                                                &PyListIter_Type);
     if (it == NULL) {
-        it = PyObject_GC_New(_PyListIterObject, &PyListIter_Type);
-        if (it == NULL) {
-            return NULL;
-        }
+        return NULL;
     }
     it->it_index = 0;
     it->it_seq = (PyListObject *)Py_NewRef(seq);
@@ -4240,7 +4236,7 @@ listiter_dealloc(PyObject *self)
     _PyObject_GC_UNTRACK(it);
     Py_XDECREF(it->it_seq);
     assert(Py_IS_TYPE(self, &PyListIter_Type));
-    _Py_FREELIST_FREE(list_iters, it, PyObject_GC_Del);
+    _Py_FREELIST_GC_DEL(_PyListIterObject, list_iters, it);
 }
 
 static int

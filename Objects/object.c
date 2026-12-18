@@ -24,6 +24,7 @@
 #include "pycore_memoryobject.h"  // _PyManagedBuffer_Type
 #include "pycore_namespace.h"     // _PyNamespace_Type
 #include "pycore_object.h"        // export _Py_SwappedOp
+#include "pycore_object_alloc.h"  // _PyObject_MallocSized()
 #include "pycore_optimizer.h"     // _PyUOpExecutor_Type
 #include "pycore_pyerrors.h"      // _PyErr_Occurred()
 #include "pycore_pymem.h"         // _PyMem_IsPtrFreed()
@@ -559,11 +560,17 @@ PyObject_InitVar(PyVarObject *op, PyTypeObject *tp, Py_ssize_t size)
 PyObject *
 _PyObject_New(PyTypeObject *tp)
 {
-    PyObject *op = (PyObject *) PyObject_Malloc(_PyObject_SIZE(tp));
+    const size_t size = _PyObject_SIZE(tp);
+    int sized = _PyType_FreesSized(tp);
+    PyObject *op = sized ? _PyObject_MallocSized(tp, size)
+                         : PyObject_Malloc(size);
     if (op == NULL) {
         return PyErr_NoMemory();
     }
     _PyObject_Init(op, tp);
+    if (sized) {
+        _PyObject_SetSizeClass(op, size);
+    }
     return op;
 }
 
@@ -572,12 +579,22 @@ _PyObject_NewVar(PyTypeObject *tp, Py_ssize_t nitems)
 {
     PyVarObject *op;
     const size_t size = _PyObject_VAR_SIZE(tp, nitems);
-    op = (PyVarObject *) PyObject_Malloc(size);
+    int sized = _PyType_FreesSized(tp);
+    op = sized ? _PyObject_MallocSized(tp, size) : PyObject_Malloc(size);
     if (op == NULL) {
         return (PyVarObject *)PyErr_NoMemory();
     }
     _PyObject_InitVar(op, tp, nitems);
+    if (sized) {
+        _PyObject_SetSizeClass((PyObject *)op, size);
+    }
     return op;
+}
+
+void
+_PyObject_FreeNonGC(void *op)
+{
+    _PyObject_FreeObject(op);
 }
 
 void
@@ -910,6 +927,8 @@ clear_freelist(struct _Py_freelist *freelist, int is_finalization,
 {
     void *ptr;
     while ((ptr = _PyFreeList_PopNoStats(freelist)) != NULL) {
+        // Don't let the link be read as a size class in ob_flags
+        *(void **)ptr = NULL;
         dofree(ptr);
     }
     assert(freelist->size == 0 || freelist->size == -1);
@@ -920,6 +939,12 @@ clear_freelist(struct _Py_freelist *freelist, int is_finalization,
 }
 
 static void
+free_sized_object_block(void *link)
+{
+    PyObject_Free((void **)link - _Py_SIZED_LINK_WORD);
+}
+
+static void
 free_object(void *obj)
 {
     PyObject *op = (PyObject *)obj;
@@ -927,6 +952,31 @@ free_object(void *obj)
     tp->tp_free(op);
     Py_DECREF(tp);
 }
+
+#ifdef _Py_SIZED_FREELISTS
+// Clears the size class freelists and makes them reject blocks. Returns 0 if
+// they are disabled already (finalization).
+int
+_PyObject_DisableSizedFreeLists(struct _Py_freelists *freelists)
+{
+    if (freelists->sized[0].size < 0) {
+        return 0;
+    }
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        clear_freelist(&freelists->sized[i], 1, free_sized_object_block);
+    }
+    return 1;
+}
+
+void
+_PyObject_EnableSizedFreeLists(struct _Py_freelists *freelists)
+{
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        assert(freelists->sized[i].freelist == NULL);
+        freelists->sized[i].size = 0;
+    }
+}
+#endif
 
 void
 _PyObject_ClearFreeLists(struct _Py_freelists *freelists, int is_finalization)
@@ -962,6 +1012,10 @@ _PyObject_ClearFreeLists(struct _Py_freelists *freelists, int is_finalization)
     clear_freelist(&freelists->pycmethodobject, is_finalization, PyObject_GC_Del);
     clear_freelist(&freelists->pymethodobjects, is_finalization, free_object);
     clear_freelist(&freelists->tracebacks, is_finalization, PyObject_GC_Del);
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        clear_freelist(&freelists->sized[i], is_finalization,
+                       free_sized_object_block);
+    }
 }
 
 /*
@@ -2741,14 +2795,14 @@ _PyTypes_FiniTypes(PyInterpreterState *interp)
 
 
 static inline void
-new_reference(PyObject *op)
+new_reference(PyObject *op, uint16_t flags)
 {
     // Skip the immortal object check in Py_SET_REFCNT; always set refcnt to 1
 #if !defined(Py_GIL_DISABLED)
 #if SIZEOF_VOID_P > 4
-    op->ob_refcnt_full = 1;
+    op->ob_refcnt_full = 1 | ((int64_t)flags << 48);
     assert(op->ob_refcnt == 1);
-    assert(op->ob_flags == 0);
+    assert(op->ob_flags == flags);
 #else
     op->ob_refcnt = 1;
 #endif
@@ -2779,13 +2833,37 @@ _Py_NewReference(PyObject *op)
 #ifdef Py_REF_DEBUG
     _Py_IncRefTotal(_PyThreadState_GET());
 #endif
-    new_reference(op);
+    new_reference(op, 0);
 }
+
+#ifdef _Py_SIZED_FREELISTS
+void
+_Py_NewReferenceWithFlags(PyObject *op, uint16_t flags)
+{
+#ifdef Py_REF_DEBUG
+    _Py_IncRefTotal(_PyThreadState_GET());
+#endif
+    new_reference(op, flags);
+}
+
+Py_NO_INLINE PyObject *
+_PyObject_NewSized(PyTypeObject *tp, size_t size, uint16_t flags)
+{
+    PyObject *op = _PyObject_MallocFixedMiss(size, &flags);
+    if (op == NULL) {
+        return PyErr_NoMemory();
+    }
+    assert(!_PyType_HasFeature(tp, Py_TPFLAGS_HEAPTYPE));
+    Py_SET_TYPE(op, tp);
+    _Py_NewReferenceWithFlags(op, flags);
+    return op;
+}
+#endif
 
 void
 _Py_NewReferenceNoTotal(PyObject *op)
 {
-    new_reference(op);
+    new_reference(op, 0);
 }
 
 void

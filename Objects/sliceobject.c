@@ -19,6 +19,7 @@ this type and there is exactly one in existence.
 #include "pycore_long.h"          // _PyLong_GetZero()
 #include "pycore_modsupport.h"    // _PyArg_NoKeywords()
 #include "pycore_object.h"        // _PyObject_GC_TRACK()
+#include "pycore_object_alloc.h"  // _Py_FREELIST_GC_NEW()
 #include "pycore_sliceobject.h"   // _PyBuildSlice_ConsumeRefs
 
 #include "clinic/sliceobject.c.h"
@@ -128,12 +129,10 @@ PyObject *
 _PyBuildSlice_ConsumeRefs(PyObject *start, PyObject *stop, PyObject *step)
 {
     assert(start != NULL && stop != NULL && step != NULL);
-    PySliceObject *obj = _Py_FREELIST_POP(PySliceObject, slices);
+    PySliceObject *obj = _Py_FREELIST_GC_NEW(PySliceObject, slices,
+                                             &PySlice_Type);
     if (obj == NULL) {
-        obj = PyObject_GC_New(PySliceObject, &PySlice_Type);
-        if (obj == NULL) {
-            goto error;
-        }
+        goto error;
     }
 
     obj->start = start;
@@ -356,7 +355,7 @@ slice_dealloc(PyObject *op)
     Py_DECREF(r->step);
     Py_DECREF(r->start);
     Py_DECREF(r->stop);
-    _Py_FREELIST_FREE(slices, r, PyObject_GC_Del);
+    _Py_FREELIST_GC_DEL(PySliceObject, slices, r);
 }
 
 static PyObject *

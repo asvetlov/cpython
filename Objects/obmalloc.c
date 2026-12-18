@@ -1150,6 +1150,14 @@ void
 PyMem_SetAllocator(PyMemAllocatorDomain domain, PyMemAllocatorEx *allocator)
 {
     PyMutex_Lock(&ALLOCATORS_MUTEX);
+    if (domain == PYMEM_DOMAIN_OBJ) {
+        struct _pymem_allocators *a = &_PyRuntime.allocators;
+        if (!a->obj_startup_saved) {
+            a->obj_startup = _PyObject;
+            a->obj_startup_saved = 1;
+        }
+        a->obj_hooked = !pymemallocator_eq(allocator, &a->obj_startup);
+    }
     set_allocator_unlocked(domain, allocator);
     PyMutex_Unlock(&ALLOCATORS_MUTEX);
 }
@@ -2541,6 +2549,7 @@ pymalloc_alloc(OMState *state, void *Py_UNUSED(ctx), size_t nbytes)
 }
 
 
+__attribute__((always_inline))
 void *
 _PyObject_Malloc(void *ctx, size_t nbytes)
 {
@@ -2823,6 +2832,7 @@ pymalloc_free(OMState *state, void *Py_UNUSED(ctx), void *p)
 }
 
 
+__attribute__((always_inline))
 void
 _PyObject_Free(void *ctx, void *p)
 {

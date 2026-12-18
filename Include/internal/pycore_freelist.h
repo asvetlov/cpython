@@ -34,6 +34,11 @@ _Py_freelists_GET(void)
 #define _Py_FREELIST_FREE(NAME, op, freefunc) \
     _PyFreeList_Free(&_Py_freelists_GET()->NAME, _PyObject_CAST(op), \
                      Py_ ## NAME ## _MAXFREELIST, freefunc)
+#ifdef _Py_SIZED_FREELISTS
+// Objects use the size class freelists instead (pycore_object_alloc.h)
+#define _Py_FREELIST_PUSH(NAME, op, limit) ((void)(op), 0)
+#define _Py_FREELIST_POP(TYPE, NAME) ((TYPE *)NULL)
+#else
 // Pushes `op` to the freelist, returns 1 if successful, 0 if the freelist is full
 #define _Py_FREELIST_PUSH(NAME, op, limit) \
     _PyFreeList_Push(&_Py_freelists_GET()->NAME, _PyObject_CAST(op), limit)
@@ -41,6 +46,7 @@ _Py_freelists_GET(void)
 // Pops a PyObject from the freelist, returns NULL if the freelist is empty.
 #define _Py_FREELIST_POP(TYPE, NAME) \
     _Py_CAST(TYPE*, _PyFreeList_Pop(&_Py_freelists_GET()->NAME))
+#endif
 
 // Pops a non-PyObject data structure from the freelist, returns NULL if the
 // freelist is empty.
@@ -105,6 +111,10 @@ _PyFreeList_PopMem(struct _Py_freelist *fl)
 }
 
 extern void _PyObject_ClearFreeLists(struct _Py_freelists *freelists, int is_finalization);
+#ifdef _Py_SIZED_FREELISTS
+extern int _PyObject_DisableSizedFreeLists(struct _Py_freelists *freelists);
+extern void _PyObject_EnableSizedFreeLists(struct _Py_freelists *freelists);
+#endif
 
 #ifdef __cplusplus
 }

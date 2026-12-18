@@ -50,6 +50,7 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #include "pycore_interp.h"        // PyInterpreterState.fs_codec
 #include "pycore_long.h"          // _PyLong_FormatWriter()
 #include "pycore_object.h"        // _PyObject_GC_TRACK(), _Py_FatalRefcountError()
+#include "pycore_object_alloc.h"  // _PyObject_MallocSized()
 #include "pycore_pathconfig.h"    // _Py_DumpPathConfig()
 #include "pycore_pyerrors.h"      // _PyUnicodeTranslateError_Create()
 #include "pycore_pyhash.h"        // _Py_HashSecret_t
@@ -1108,7 +1109,7 @@ _PyUnicode_ResizeCompact(PyObject *unicode, Py_ssize_t length)
 #endif
     _PyReftracerTrack(unicode, PyRefTracer_DESTROY);
 
-    new_unicode = (PyObject *)PyObject_Realloc(unicode, new_size);
+    new_unicode = (PyObject *)_PyObject_ReallocSized(unicode, new_size);
     if (new_unicode == NULL) {
         _Py_NewReferenceNoTotal(unicode);
         PyErr_NoMemory();
@@ -1116,6 +1117,9 @@ _PyUnicode_ResizeCompact(PyObject *unicode, Py_ssize_t length)
     }
     unicode = new_unicode;
     _Py_NewReferenceNoTotal(unicode);
+    if (PyUnicode_CheckExact(unicode)) {
+        _PyObject_SetSizeClass(unicode, new_size);
+    }
 
     _PyUnicode_LENGTH(unicode) = length;
 #ifdef Py_DEBUG
@@ -1322,11 +1326,13 @@ PyUnicode_New(Py_ssize_t size, Py_UCS4 maxchar)
      * PyObject_New() so we are able to allocate space for the object and
      * it's data buffer.
      */
-    obj = (PyObject *) PyObject_Malloc(struct_size + (size + 1) * char_size);
+    size_t alloc_size = struct_size + (size + 1) * char_size;
+    obj = (PyObject *)_PyObject_MallocSized(&PyUnicode_Type, alloc_size);
     if (obj == NULL) {
         return PyErr_NoMemory();
     }
     _PyObject_Init(obj, &PyUnicode_Type);
+    _PyObject_SetSizeClass(obj, alloc_size);
 
     unicode = (PyCompactUnicodeObject *)obj;
     if (is_ascii)
@@ -1714,7 +1720,12 @@ unicode_dealloc(PyObject *unicode)
         PyMem_Free(_PyUnicode_DATA_ANY(unicode));
     }
 
-    Py_TYPE(unicode)->tp_free(unicode);
+    if (PyUnicode_CheckExact(unicode)) {
+        _PyObject_FreeObject(unicode);
+    }
+    else {
+        Py_TYPE(unicode)->tp_free(unicode);
+    }
 }
 
 #ifdef Py_DEBUG

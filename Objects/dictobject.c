@@ -125,6 +125,7 @@ As a consequence of this, split keys have a maximum size of 16.
 #include "pycore_freelist.h"      // _PyFreeListState_GET()
 #include "pycore_gc.h"            // _PyObject_GC_IS_TRACKED()
 #include "pycore_object.h"        // _PyObject_GC_TRACK(), _PyDebugAllocatorStats()
+#include "pycore_object_alloc.h"  // _Py_FREELIST_GC_NEW()
 #include "pycore_pyatomic_ft_wrappers.h" // FT_ATOMIC_LOAD_SSIZE_RELAXED
 #include "pycore_pyerrors.h"      // _PyErr_GetRaisedException()
 #include "pycore_pystate.h"       // _PyThreadState_GET()
@@ -966,18 +967,39 @@ new_dict_impl(PyDictObject *mp, PyDictKeysObject *keys,
     return (PyObject *)mp;
 }
 
+#ifdef _Py_SIZED_FREELISTS
+static Py_NO_INLINE PyObject*
+new_dict_slow(PyDictKeysObject *keys, PyDictValues *values,
+              Py_ssize_t used, int free_values_on_failure)
+{
+    Py_ssize_t idx = _Py_SizeClassOf(sizeof(PyGC_Head) + sizeof(PyDictObject));
+    PyObject *op = _PyObject_GC_NewSized(&PyDict_Type, sizeof(PyDictObject),
+                                         _Py_SIZE_CLASS_FLAGS(idx));
+    return new_dict_impl((PyDictObject *)op, keys, values, used,
+                         free_values_on_failure, 0, 1);
+}
+#endif
+
 /* Consumes a reference to the keys object */
 static PyObject*
 new_dict(PyDictKeysObject *keys, PyDictValues *values,
          Py_ssize_t used, int free_values_on_failure)
 {
-    PyDictObject *mp = _Py_FREELIST_POP(PyDictObject, dicts);
-    if (mp == NULL) {
-        mp = PyObject_GC_New(PyDictObject, &PyDict_Type);
+#ifdef _Py_SIZED_FREELISTS
+    PyObject *op = _PyObject_GC_PopFixedRaw(&PyDict_Type,
+                                            sizeof(PyDictObject));
+    if (op == NULL) {
+        return new_dict_slow(keys, values, used, free_values_on_failure);
     }
+    new_dict_impl((PyDictObject *)op, keys, values, used, 0, 0, 0);
+    _PyObject_GC_TrackNew(op);
+    return op;
+#else
+    PyDictObject *mp = _Py_FREELIST_GC_NEW(PyDictObject, dicts, &PyDict_Type);
     assert(mp == NULL || Py_IS_TYPE(mp, &PyDict_Type));
 
     return new_dict_impl(mp, keys, values, used, free_values_on_failure, 0, 1);
+#endif
 }
 
 /* Consumes a reference to the keys object */
@@ -985,10 +1007,7 @@ static PyObject*
 new_dict_untracked(PyDictKeysObject *keys, PyDictValues *values,
                    Py_ssize_t used, int free_values_on_failure)
 {
-    PyDictObject *mp = _Py_FREELIST_POP(PyDictObject, dicts);
-    if (mp == NULL) {
-        mp = PyObject_GC_New(PyDictObject, &PyDict_Type);
-    }
+    PyDictObject *mp = _Py_FREELIST_GC_NEW(PyDictObject, dicts, &PyDict_Type);
     assert(mp == NULL || Py_IS_TYPE(mp, &PyDict_Type));
 
     return new_dict_impl(mp, keys, values, used, free_values_on_failure, 0, 0);
@@ -3766,7 +3785,7 @@ dict_dealloc(PyObject *self)
         dictkeys_decref(keys, false);
     }
     if (Py_IS_TYPE(mp, &PyDict_Type)) {
-        _Py_FREELIST_FREE(dicts, mp, Py_TYPE(mp)->tp_free);
+        _Py_FREELIST_GC_DEL(PyDictObject, dicts, mp);
     }
     else {
         Py_TYPE(mp)->tp_free((PyObject *)mp);

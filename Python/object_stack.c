@@ -11,7 +11,7 @@ extern void _PyObjectStackChunk_Free(_PyObjectStackChunk *);
 _PyObjectStackChunk *
 _PyObjectStackChunk_New(void)
 {
-    _PyObjectStackChunk *buf = _Py_FREELIST_POP_MEM(object_stack_chunks);
+    _PyObjectStackChunk *buf = _PyFreeList_PopMem(&_Py_freelists_GET()->object_stack_chunks);
     if (buf == NULL) {
         // NOTE: we use PyMem_RawMalloc() here because this is used by the GC
         // during mimalloc heap traversal. In that context, it is not safe to
@@ -30,7 +30,8 @@ void
 _PyObjectStackChunk_Free(_PyObjectStackChunk *buf)
 {
     assert(buf->n == 0);
-    _Py_FREELIST_FREE(object_stack_chunks, buf, PyMem_RawFree);
+    _PyFreeList_Free(&_Py_freelists_GET()->object_stack_chunks, buf,
+                     Py_object_stack_chunks_MAXFREELIST, PyMem_RawFree);
 }
 
 void
