@@ -97,10 +97,11 @@ PyTuple_New(Py_ssize_t size)
         return NULL;
     }
     if (size <= PyTuple_MAXSAVESIZE) {
-        // Relaxed stores keep GCC from emitting "rep stos", which is slow
-        // to start.
+        // Volatile stores keep GCC from turning the loop into "rep stos",
+        // which is slow to start.
+        PyObject *volatile *items = op->ob_item;
         for (Py_ssize_t i = 0; i < size; i++) {
-            _Py_atomic_store_ptr_relaxed(&op->ob_item[i], NULL);
+            items[i] = NULL;
         }
     }
     else {
