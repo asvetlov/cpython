@@ -194,33 +194,11 @@ _Py_SizedCopy(void *dst, const void *src, size_t n)
     }
 }
 
-// Inline pymalloc for the miss paths: PGO sees too few misses to do it.
-// Not for extension modules, which can't see these symbols.
+// Freelist miss paths, in obmalloc.c. Extension modules can't see them.
 #if defined(_Py_SIZED_FREELISTS) && defined(WITH_PYMALLOC) \
     && !defined(Py_BUILD_CORE_MODULE) && !defined(Py_STATS)
-extern void *_PyObject_Malloc(void *ctx, size_t size);
-extern void _PyObject_Free(void *ctx, void *p);
-
-static inline void *
-_PyObject_MallocMiss(size_t size)
-{
-    PyMemAllocatorEx *alloc = &_PyRuntime.allocators.standard.obj;
-    if (alloc->malloc == _PyObject_Malloc) {
-        return _PyObject_Malloc(alloc->ctx, size);
-    }
-    return PyObject_Malloc(size);
-}
-
-static inline void
-_PyObject_FreeMiss(void *mem)
-{
-    PyMemAllocatorEx *alloc = &_PyRuntime.allocators.standard.obj;
-    if (alloc->free == _PyObject_Free) {
-        _PyObject_Free(alloc->ctx, mem);
-        return;
-    }
-    PyObject_Free(mem);
-}
+extern void *_PyObject_MallocMiss(size_t size);
+extern void _PyObject_FreeMiss(void *mem);
 #else
 #  define _PyObject_MallocMiss PyObject_Malloc
 #  define _PyObject_FreeMiss PyObject_Free

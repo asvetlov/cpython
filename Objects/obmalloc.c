@@ -5,6 +5,7 @@
 #include "pycore_interp.h"        // _PyInterpreterState_HasFeature
 #include "pycore_mmap.h"          // _PyAnnotateMemoryMap()
 #include "pycore_object.h"        // _PyDebugAllocatorStats() definition
+#include "pycore_object_alloc.h"  // _PyObject_MallocMiss()
 #include "pycore_obmalloc.h"
 #include "pycore_obmalloc_init.h"
 #include "pycore_pyerrors.h"      // _Py_FatalErrorFormat()
@@ -2549,9 +2550,9 @@ pymalloc_alloc(OMState *state, void *Py_UNUSED(ctx), size_t nbytes)
 }
 
 
-__attribute__((always_inline))
-void *
-_PyObject_Malloc(void *ctx, size_t nbytes)
+// Shared by _PyObject_Malloc() and _PyObject_MallocMiss()
+static inline Py_ALWAYS_INLINE void *
+object_malloc(void *ctx, size_t nbytes)
 {
     OMState *state = get_state();
     void* ptr = pymalloc_alloc(state, ctx, nbytes);
@@ -2564,6 +2565,12 @@ _PyObject_Malloc(void *ctx, size_t nbytes)
         raw_allocated_blocks++;
     }
     return ptr;
+}
+
+void *
+_PyObject_Malloc(void *ctx, size_t nbytes)
+{
+    return object_malloc(ctx, nbytes);
 }
 
 
@@ -2832,9 +2839,9 @@ pymalloc_free(OMState *state, void *Py_UNUSED(ctx), void *p)
 }
 
 
-__attribute__((always_inline))
-void
-_PyObject_Free(void *ctx, void *p)
+// Shared by _PyObject_Free() and _PyObject_FreeMiss()
+static inline Py_ALWAYS_INLINE void
+object_free(void *ctx, void *p)
 {
     /* PyObject_Free(NULL) has no effect */
     if (p == NULL) {
@@ -2848,6 +2855,35 @@ _PyObject_Free(void *ctx, void *p)
         raw_allocated_blocks--;
     }
 }
+
+void
+_PyObject_Free(void *ctx, void *p)
+{
+    object_free(ctx, p);
+}
+
+#if defined(_Py_SIZED_FREELISTS) && !defined(Py_STATS)
+// The freelist miss paths: pymalloc inlined unless the allocator is hooked.
+// PGO sees too few misses to inline it on its own.
+void *
+_PyObject_MallocMiss(size_t size)
+{
+    if (_PyObject.malloc == _PyObject_Malloc) {
+        return object_malloc(_PyObject.ctx, size);
+    }
+    return PyObject_Malloc(size);
+}
+
+void
+_PyObject_FreeMiss(void *mem)
+{
+    if (_PyObject.free == _PyObject_Free) {
+        object_free(_PyObject.ctx, mem);
+        return;
+    }
+    PyObject_Free(mem);
+}
+#endif
 
 
 /* pymalloc realloc.
