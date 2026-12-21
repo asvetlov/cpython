@@ -127,29 +127,6 @@ _Py_SizeClassOf(size_t size)
           + (((size_t)(idx) - Py_SIZED_FREELIST_LINEAR_CLASSES) \
              & (Py_SIZED_FREELIST_STEPS - 1))))
 
-// A table, since division is slow on the free path
-static inline Py_ssize_t
-_Py_SizedFreeListLimit(Py_ssize_t idx)
-{
-#define L(i) (uint32_t)((i) < Py_SIZED_FREELIST_CLASSES \
-                        ? Py_sized_MAXFREELIST_BYTES / _Py_SIZE_CLASS_BYTES(i) \
-                        : 0)
-    static const uint32_t limits[] = {
-        L(0), L(1), L(2), L(3), L(4), L(5), L(6), L(7), L(8), L(9),
-        L(10), L(11), L(12), L(13), L(14), L(15), L(16), L(17), L(18), L(19),
-        L(20), L(21), L(22), L(23), L(24), L(25), L(26), L(27), L(28), L(29),
-        L(30), L(31), L(32), L(33), L(34), L(35), L(36), L(37), L(38), L(39),
-        L(40), L(41), L(42), L(43), L(44), L(45), L(46), L(47), L(48), L(49),
-        L(50), L(51), L(52), L(53), L(54), L(55), L(56), L(57), L(58), L(59),
-        L(60), L(61), L(62),
-    };
-#undef L
-    static_assert(Py_ARRAY_LENGTH(limits) >= Py_SIZED_FREELIST_CLASSES,
-                  "one limit per size class");
-    assert(idx >= 0 && idx < Py_SIZED_FREELIST_CLASSES);
-    return limits[idx];
-}
-
 // Word of a freed object block that holds the freelist link. Debug builds keep
 // the zero refcount in the first one, so that a stray Py_DECREF() still fails.
 #ifdef Py_DEBUG
@@ -159,18 +136,34 @@ _Py_SizedFreeListLimit(Py_ssize_t idx)
 #endif
 
 static inline int
-_PyObject_SizedPush(struct _Py_freelist *fl, void *mem, Py_ssize_t limit)
+_PyObject_SizedPush(struct _Py_sized_freelist *sfl, void *mem)
 {
-    return _PyFreeList_Push(fl, (void **)mem + _Py_SIZED_LINK_WORD, limit);
+    if (sfl->room > 0) {
+        void **link = (void **)mem + _Py_SIZED_LINK_WORD;
+        *link = sfl->freelist;
+        sfl->freelist = link;
+        sfl->room--;
+        OBJECT_STAT_INC(to_freelist);
+        return 1;
+    }
+    // Frees while disabled are not overflows
+    if (sfl->room == 0) {
+        sfl->overflows++;
+    }
+    return 0;
 }
 
 static inline void *
-_PyObject_SizedPop(struct _Py_freelist *fl)
+_PyObject_SizedPop(struct _Py_sized_freelist *sfl)
 {
-    void **link = (void **)_PyFreeList_PopMem(fl);
+    void **link = (void **)sfl->freelist;
     if (link == NULL) {
+        sfl->underflows++;
         return NULL;
     }
+    sfl->freelist = *link;
+    sfl->room++;
+    OBJECT_STAT_INC(from_freelist);
     void *mem = link - _Py_SIZED_LINK_WORD;
     if (mem == NULL) {
         // Not deduced with -fwrapv: saves the caller a check
@@ -252,8 +245,7 @@ _PyObject_FreeSized(PyObject *op, void *mem)
     size_t cls = (op->ob_flags & _Py_SIZE_CLASS_MASK) >> _Py_SIZE_CLASS_SHIFT;
     if (cls != 0 && !_PyRuntime.allocators.obj_hooked) {
         assert(cls <= Py_SIZED_FREELIST_CLASSES);
-        Py_ssize_t limit = _Py_SizedFreeListLimit(cls - 1);
-        if (_PyObject_SizedPush(&_Py_freelists_GET()->sized[cls - 1], mem, limit)) {
+        if (_PyObject_SizedPush(&_Py_freelists_GET()->sized[cls - 1], mem)) {
             return;
         }
     }
@@ -380,8 +372,7 @@ _PyObject_PushFixedClass(PyObject *op, size_t presize, size_t size)
 {
     Py_ssize_t idx = _Py_SizeClassOf(size);
     return _PyObject_SizedPush(&_Py_freelists_GET()->sized[idx],
-                               (char *)op - presize,
-                               _Py_SizedFreeListLimit(idx));
+                               (char *)op - presize);
 }
 
 static inline Py_ALWAYS_INLINE int

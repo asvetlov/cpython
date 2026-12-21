@@ -60,7 +60,8 @@ extern "C" {
 #  define Py_SIZED_FREELIST_CLASSES \
     (Py_SIZED_FREELIST_LINEAR_CLASSES \
      + Py_SIZED_FREELIST_DOUBLINGS * Py_SIZED_FREELIST_STEPS)
-// Bytes kept per size class
+// Bytes kept per size class at startup. Collections then move them between
+// classes, keeping the total.
 #  ifndef Py_sized_MAXFREELIST_BYTES
 #    define Py_sized_MAXFREELIST_BYTES (64 * 1024)
 #  endif
@@ -74,6 +75,18 @@ struct _Py_freelist {
 
     // The number of items in the free list or -1 if the free list is disabled
     Py_ssize_t size;
+};
+
+// A size class freelist with a limit that collections adapt to its use. It
+// counts the free room rather than the entries, so that a push compares with
+// zero instead of loading the limit.
+struct _Py_sized_freelist {
+    void *freelist;
+    Py_ssize_t room;      // blocks it may still take, or -1 if disabled
+    uint32_t limit;
+    uint32_t overflows;   // frees that found the list full
+    uint32_t underflows;  // allocations that found it empty
+    uint32_t quiet;       // collections in a row without an underflow
 };
 
 struct _Py_freelists {
@@ -100,7 +113,7 @@ struct _Py_freelists {
     struct _Py_freelist pycmethodobject;
     struct _Py_freelist pymethodobjects;
     struct _Py_freelist tracebacks;
-    struct _Py_freelist sized[Py_SIZED_FREELIST_CLASSES];
+    struct _Py_sized_freelist sized[Py_SIZED_FREELIST_CLASSES];
 };
 
 #ifdef __cplusplus

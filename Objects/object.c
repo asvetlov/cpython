@@ -939,12 +939,6 @@ clear_freelist(struct _Py_freelist *freelist, int is_finalization,
 }
 
 static void
-free_sized_object_block(void *link)
-{
-    PyObject_Free((void **)link - _Py_SIZED_LINK_WORD);
-}
-
-static void
 free_object(void *obj)
 {
     PyObject *op = (PyObject *)obj;
@@ -954,16 +948,47 @@ free_object(void *obj)
 }
 
 #ifdef _Py_SIZED_FREELISTS
+static void
+free_sized_object_block(void *link)
+{
+    PyObject_Free((void **)link - _Py_SIZED_LINK_WORD);
+}
+
+// Frees one block of a non-empty list
+static void
+free_sized_block(struct _Py_sized_freelist *sfl)
+{
+    void **link = (void **)sfl->freelist;
+    assert(link != NULL);
+    sfl->freelist = *link;
+    sfl->room++;
+    // Don't let the link be read as a size class in ob_flags
+    *link = NULL;
+    free_sized_object_block(link);
+}
+
+static void
+clear_sized_freelist(struct _Py_sized_freelist *sfl, int is_finalization)
+{
+    while (sfl->freelist != NULL) {
+        free_sized_block(sfl);
+    }
+    assert(sfl->room == sfl->limit || sfl->room < 0);
+    if (is_finalization) {
+        sfl->room = -1;
+    }
+}
+
 // Clears the size class freelists and makes them reject blocks. Returns 0 if
 // they are disabled already (finalization).
 int
 _PyObject_DisableSizedFreeLists(struct _Py_freelists *freelists)
 {
-    if (freelists->sized[0].size < 0) {
+    if (freelists->sized[0].room < 0) {
         return 0;
     }
     for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
-        clear_freelist(&freelists->sized[i], 1, free_sized_object_block);
+        clear_sized_freelist(&freelists->sized[i], 1);
     }
     return 1;
 }
@@ -972,8 +997,95 @@ void
 _PyObject_EnableSizedFreeLists(struct _Py_freelists *freelists)
 {
     for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
-        assert(freelists->sized[i].freelist == NULL);
-        freelists->sized[i].size = 0;
+        struct _Py_sized_freelist *sfl = &freelists->sized[i];
+        assert(sfl->freelist == NULL);
+        sfl->room = sfl->limit;
+    }
+}
+
+// Bounds of the bytes one class may keep, and of the total
+#define SIZED_MIN_BYTES (Py_sized_MAXFREELIST_BYTES / 8)
+#define SIZED_MAX_BYTES (Py_sized_MAXFREELIST_BYTES * 8)
+#define SIZED_TOTAL_BYTES \
+    ((size_t)Py_sized_MAXFREELIST_BYTES * Py_SIZED_FREELIST_CLASSES)
+
+void
+_PyObject_InitSizedFreeLists(struct _Py_freelists *freelists)
+{
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        struct _Py_sized_freelist *sfl = &freelists->sized[i];
+        sfl->limit = (uint32_t)(Py_sized_MAXFREELIST_BYTES
+                                / _Py_SIZE_CLASS_BYTES(i));
+        sfl->room = sfl->limit;
+        sfl->overflows = sfl->underflows = sfl->quiet = 0;
+    }
+}
+
+static void
+set_sized_limit(struct _Py_sized_freelist *sfl, uint32_t limit)
+{
+    sfl->room += (Py_ssize_t)limit - (Py_ssize_t)sfl->limit;
+    sfl->limit = limit;
+    while (sfl->room < 0) {
+        free_sized_block(sfl);
+    }
+}
+
+// Called at each collection. Moves bytes to classes whose blocks were freed
+// while full and allocated again while empty, and takes them from classes
+// that never ran empty or whose bursts no affordable limit would absorb.
+// Limits stay put while the allocator is hooked, so that tracing sees the
+// freelists keep a steady amount of memory.
+void
+_PyObject_AdaptSizedFreeLists(struct _Py_freelists *freelists)
+{
+    if (freelists->sized[0].room < 0) {
+        return;
+    }
+    if (_PyRuntime.allocators.obj_hooked) {
+        for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+            freelists->sized[i].overflows = freelists->sized[i].underflows = 0;
+        }
+        return;
+    }
+    size_t total = 0;
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        total += freelists->sized[i].limit * _Py_SIZE_CLASS_BYTES(i);
+    }
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        struct _Py_sized_freelist *sfl = &freelists->sized[i];
+        size_t bytes = _Py_SIZE_CLASS_BYTES(i);
+        uint64_t lo = Py_MAX(SIZED_MIN_BYTES / bytes, (size_t)1);
+        uint64_t hi = SIZED_MAX_BYTES / bytes;
+        uint64_t limit = sfl->limit;
+        uint64_t over = sfl->overflows, under = sfl->underflows;
+        sfl->overflows = sfl->underflows = 0;
+        if (over > 16 * limit && under > 16 * limit) {
+            sfl->quiet = 0;
+            if (limit > lo) {
+                total -= (limit - lo) * bytes;
+                set_sized_limit(sfl, (uint32_t)lo);
+            }
+        }
+        else if (Py_MIN(over, under) * 8 > limit && limit < hi) {
+            sfl->quiet = 0;
+            uint64_t new_limit = Py_MIN(2 * limit, hi);
+            if (total + (new_limit - limit) * bytes <= SIZED_TOTAL_BYTES) {
+                total += (new_limit - limit) * bytes;
+                set_sized_limit(sfl, (uint32_t)new_limit);
+            }
+        }
+        else if (under == 0 && sfl->room < (Py_ssize_t)limit) {
+            if (++sfl->quiet >= 3 && limit > lo) {
+                sfl->quiet = 0;
+                uint64_t new_limit = Py_MAX(limit / 2, lo);
+                total -= (limit - new_limit) * bytes;
+                set_sized_limit(sfl, (uint32_t)new_limit);
+            }
+        }
+        else {
+            sfl->quiet = 0;
+        }
     }
 }
 #endif
@@ -1012,10 +1124,11 @@ _PyObject_ClearFreeLists(struct _Py_freelists *freelists, int is_finalization)
     clear_freelist(&freelists->pycmethodobject, is_finalization, PyObject_GC_Del);
     clear_freelist(&freelists->pymethodobjects, is_finalization, free_object);
     clear_freelist(&freelists->tracebacks, is_finalization, PyObject_GC_Del);
+#ifdef _Py_SIZED_FREELISTS
     for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
-        clear_freelist(&freelists->sized[i], is_finalization,
-                       free_sized_object_block);
+        clear_sized_freelist(&freelists->sized[i], is_finalization);
     }
+#endif
 }
 
 /*
@@ -2576,6 +2689,9 @@ PyObject _Py_NotImplementedStruct = _PyObject_HEAD_INIT(&_PyNotImplemented_Type)
 PyStatus
 _PyObject_InitState(PyInterpreterState *interp)
 {
+#ifdef _Py_SIZED_FREELISTS
+    _PyObject_InitSizedFreeLists(&interp->object_state.freelists);
+#endif
 #ifdef Py_TRACE_REFS
     if (refchain_init(interp) < 0) {
         return _PyStatus_NO_MEMORY();

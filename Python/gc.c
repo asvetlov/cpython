@@ -1507,6 +1507,10 @@ gc_collect_main(PyThreadState *tstate, int generation, _PyGC_Reason reason)
 
     assert(generation >= 0 && generation < NUM_GENERATIONS);
 
+#ifdef _Py_SIZED_FREELISTS
+    _PyObject_AdaptSizedFreeLists(&tstate->interp->object_state.freelists);
+#endif
+
 #ifdef Py_STATS
     {
         PyStats *s = _PyStats_GET();

@@ -114,6 +114,8 @@ extern void _PyObject_ClearFreeLists(struct _Py_freelists *freelists, int is_fin
 #ifdef _Py_SIZED_FREELISTS
 extern int _PyObject_DisableSizedFreeLists(struct _Py_freelists *freelists);
 extern void _PyObject_EnableSizedFreeLists(struct _Py_freelists *freelists);
+extern void _PyObject_InitSizedFreeLists(struct _Py_freelists *freelists);
+extern void _PyObject_AdaptSizedFreeLists(struct _Py_freelists *freelists);
 #endif
 
 #ifdef __cplusplus
