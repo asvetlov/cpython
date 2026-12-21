@@ -38,6 +38,12 @@ class TaskGroup:
         self._base_error = None
         self._on_completed_fut = None
         self._cancel_on_enter = False
+        # Used by all_of(): a child cancelled while the group is not
+        # aborting is a failure, not a silent skip.
+        self._child_cancel_fails = False
+        # Used by all_settled() and any_of(): child exceptions stay in
+        # their tasks.  SystemExit and KeyboardInterrupt still propagate.
+        self._keep_child_errors = False
 
     def __repr__(self):
         info = ['']
@@ -278,11 +284,15 @@ class TaskGroup:
                 self._on_completed_fut.set_result(True)
 
         if task.cancelled():
-            return
-
-        exc = task.exception()
-        if exc is None:
-            return
+            if not self._child_cancel_fails or self._aborting:
+                return
+            exc = _child_cancelled_error(task)
+        else:
+            exc = task.exception()
+            if exc is None:
+                return
+            if self._keep_child_errors and not self._is_base_error(exc):
+                return
 
         self._errors.append(exc)
         if self._is_base_error(exc) and self._base_error is None:
@@ -348,3 +358,14 @@ class TaskGroup:
             if self._parent_task and not self._parent_cancel_requested:
                 self._parent_cancel_requested = True
                 self._parent_task.cancel()
+
+
+def _child_cancelled_error(task):
+    try:
+        task.result()
+    except exceptions.CancelledError as cancelled:
+        err = exceptions.ChildCancelledError(f'{task!r} was cancelled')
+        err.__cause__ = cancelled
+        return err
+    finally:
+        task = None

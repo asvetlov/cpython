@@ -1,0 +1,359 @@
+"""Tests for asyncio.all_of(), all_settled(), any_of() and as_done()."""
+
+import asyncio
+import gc
+import unittest
+import warnings
+
+
+def tearDownModule():
+    asyncio.set_event_loop(None)
+
+
+class MyExc(Exception):
+    pass
+
+
+async def value(v, delay=0):
+    await asyncio.sleep(delay)
+    return v
+
+
+async def fail(exc, delay=0):
+    await asyncio.sleep(delay)
+    raise exc
+
+
+class BaseTests:
+    eager = False
+
+    async def asyncSetUp(self):
+        if self.eager:
+            asyncio.get_running_loop().set_task_factory(
+                asyncio.eager_task_factory)
+
+    async def started(self, coro):
+        """Return a coroutine that records the task it runs in."""
+        self.children = getattr(self, 'children', [])
+
+        async def wrapper():
+            self.children.append(asyncio.current_task())
+            return await coro
+        return wrapper()
+
+    async def cancel_soon(self, task, msg=None):
+        await asyncio.sleep(0.01)
+        task.cancel(msg)
+
+
+class AllOfTests(BaseTests):
+
+    async def test_results_in_argument_order(self):
+        res = await asyncio.all_of(value(1, 0.02), value(2), value(3, 0.01))
+        self.assertEqual(res, [1, 2, 3])
+
+    async def test_empty(self):
+        self.assertEqual(await asyncio.all_of(), [])
+
+    async def test_failure_cancels_siblings(self):
+        slow = await self.started(value(1, 10))
+        with self.assertRaises(ExceptionGroup) as cm:
+            await asyncio.all_of(slow, fail(MyExc()))
+        self.assertEqual([type(e) for e in cm.exception.exceptions], [MyExc])
+        [child] = self.children
+        self.assertTrue(child.cancelled())
+
+    async def test_child_cancelled_from_outside_is_a_failure(self):
+        slow = await self.started(value(1, 10))
+        victim = await self.started(value(2, 10))
+        waiter = asyncio.create_task(asyncio.all_of(slow, victim))
+        await asyncio.sleep(0.01)
+        self.children[1].cancel('external')
+        with self.assertRaises(ExceptionGroup) as cm:
+            await waiter
+        [err] = cm.exception.exceptions
+        self.assertIsInstance(err, asyncio.ChildCancelledError)
+        self.assertIsInstance(err.__cause__, asyncio.CancelledError)
+        self.assertEqual(err.__cause__.args, ('external',))
+        self.assertTrue(self.children[0].cancelled())
+        # The waiter itself is not reported as cancelled.
+        self.assertFalse(waiter.cancelled())
+
+    async def test_child_cancelling_itself_is_a_failure(self):
+        async def quitter():
+            raise asyncio.CancelledError
+        with self.assertRaises(ExceptionGroup) as cm:
+            await asyncio.all_of(value(1), quitter())
+        self.assertEqual([type(e) for e in cm.exception.exceptions],
+                         [asyncio.ChildCancelledError])
+
+    async def test_awaiter_cancelled(self):
+        slow = await self.started(value(1, 10))
+        waiter = asyncio.create_task(asyncio.all_of(slow))
+        await asyncio.sleep(0.01)
+        waiter.cancel('stop')
+        with self.assertRaises(asyncio.CancelledError) as cm:
+            await waiter
+        self.assertEqual(cm.exception.args, ('stop',))
+        self.assertTrue(waiter.cancelled())
+        self.assertTrue(self.children[0].cancelled())
+
+    async def test_timeout(self):
+        slow = await self.started(value(1, 10))
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(0.01):
+                await asyncio.all_of(slow)
+        self.assertTrue(self.children[0].cancelled())
+        self.assertEqual(asyncio.current_task().cancelling(), 0)
+
+    async def test_rejects_non_coroutines(self):
+        coro = value(1)
+        fut = asyncio.get_running_loop().create_future()
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            with self.assertRaisesRegex(TypeError, 'all_of.*Future'):
+                await asyncio.all_of(coro, fut)
+            del coro
+            gc.collect()
+        self.assertFalse(fut.done())
+
+
+class AllSettledTests(BaseTests):
+
+    async def test_returns_finished_tasks(self):
+        victim = await self.started(value(3, 10))
+        waiter = asyncio.create_task(
+            asyncio.all_settled(value(1), fail(MyExc(), 0.02), victim))
+        await asyncio.sleep(0.01)
+        self.children[0].cancel()
+        ok, bad, cancelled = await waiter
+        self.assertEqual(ok.result(), 1)
+        self.assertIsInstance(bad.exception(), MyExc)
+        self.assertTrue(cancelled.cancelled())
+
+    async def test_failure_does_not_cancel_siblings(self):
+        res = await asyncio.all_settled(fail(MyExc()), value(2, 0.02))
+        self.assertEqual(res[1].result(), 2)
+
+    async def test_no_unretrieved_exception_warning(self):
+        loop = asyncio.get_running_loop()
+        logged = []
+        loop.set_exception_handler(lambda loop, ctx: logged.append(ctx))
+        await asyncio.all_settled(fail(MyExc()))
+        gc.collect()
+        await asyncio.sleep(0)
+        self.assertEqual(logged, [])
+
+    async def test_awaiter_cancelled(self):
+        slow = await self.started(value(1, 10))
+        waiter = asyncio.create_task(asyncio.all_settled(slow))
+        await asyncio.sleep(0.01)
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        self.assertTrue(self.children[0].cancelled())
+
+    async def test_empty(self):
+        self.assertEqual(await asyncio.all_settled(), [])
+
+
+class AnyOfTests(BaseTests):
+
+    async def test_first_success_wins(self):
+        slow = await self.started(value('slow', 10))
+        res = await asyncio.any_of(
+            fail(MyExc()), slow, value('fast', 0.01))
+        self.assertEqual(res, (2, 'fast'))
+        self.assertTrue(self.children[0].cancelled())
+        self.assertEqual(asyncio.current_task().cancelling(), 0)
+
+    async def test_last_child_wins(self):
+        res = await asyncio.any_of(fail(MyExc()), value('x', 0.01))
+        self.assertEqual(res, (1, 'x'))
+
+    async def test_all_fail(self):
+        victim = await self.started(value(1, 10))
+        waiter = asyncio.create_task(asyncio.any_of(
+            fail(MyExc('a')), victim, fail(MyExc('c'), 0.02)))
+        await asyncio.sleep(0.01)
+        self.children[0].cancel()
+        with self.assertRaises(ExceptionGroup) as cm:
+            await waiter
+        errs = cm.exception.exceptions
+        self.assertEqual([type(e) for e in errs],
+                         [MyExc, asyncio.ChildCancelledError, MyExc])
+        self.assertEqual(errs[0].args, ('a',))
+        self.assertEqual(errs[2].args, ('c',))
+
+    async def test_empty(self):
+        with self.assertRaises(ValueError):
+            await asyncio.any_of()
+
+    async def test_awaiter_cancelled(self):
+        slow = await self.started(value(1, 10))
+        waiter = asyncio.create_task(asyncio.any_of(slow))
+        await asyncio.sleep(0.01)
+        waiter.cancel('stop')
+        with self.assertRaises(asyncio.CancelledError) as cm:
+            await waiter
+        self.assertEqual(cm.exception.args, ('stop',))
+        self.assertTrue(self.children[0].cancelled())
+
+    async def test_awaiter_cancelled_as_child_wins(self):
+        # The group cancelling the losers must not swallow a cancellation
+        # of the awaiter that arrives at the same time.
+        async def winner():
+            await asyncio.sleep(0.01)
+            waiter.cancel()
+            return 1
+        waiter = asyncio.create_task(asyncio.any_of(winner(), value(2, 10)))
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+
+
+class AsDoneTests(BaseTests):
+
+    async def test_completion_order(self):
+        got = []
+        async with asyncio.as_done(
+                value(1, 0.03), value(2, 0.01), value(3, 0.02)) as tasks:
+            async for task in tasks:
+                got.append(task.result())
+        self.assertEqual(got, [2, 3, 1])
+
+    async def test_failed_and_cancelled_children_are_yielded(self):
+        victim = await self.started(value(3, 10))
+        got = []
+        async with asyncio.as_done(
+                fail(MyExc()), victim, value(2, 0.02)) as tasks:
+            async for task in tasks:
+                if not self.children[0].done():
+                    self.children[0].cancel()
+                got.append(task)
+        self.assertIsInstance(got[0].exception(), MyExc)
+        self.assertTrue(got[1].cancelled())
+        self.assertEqual(got[2].result(), 2)
+
+    async def test_break_cancels_the_rest(self):
+        slow = await self.started(value(1, 10))
+        async with asyncio.as_done(value(0), slow) as tasks:
+            async for task in tasks:
+                break
+        self.assertEqual(task.result(), 0)
+        self.assertTrue(self.children[0].cancelled())
+
+    async def test_unyielded_failure_is_not_logged(self):
+        loop = asyncio.get_running_loop()
+        logged = []
+        loop.set_exception_handler(lambda loop, ctx: logged.append(ctx))
+        async with asyncio.as_done(value(0), fail(MyExc(), 0.01)) as tasks:
+            async for task in tasks:
+                await asyncio.sleep(0.02)
+                break
+        gc.collect()
+        await asyncio.sleep(0)
+        self.assertEqual(logged, [])
+
+    async def test_body_error_is_not_grouped(self):
+        slow = await self.started(value(1, 10))
+        with self.assertRaises(MyExc):
+            async with asyncio.as_done(value(0), slow) as tasks:
+                async for task in tasks:
+                    raise MyExc
+        self.assertTrue(self.children[0].cancelled())
+
+    async def test_awaiter_cancelled(self):
+        slow = await self.started(value(1, 10))
+
+        async def body():
+            async with asyncio.as_done(slow) as tasks:
+                async for task in tasks:
+                    pass
+
+        waiter = asyncio.create_task(body())
+        await asyncio.sleep(0.01)
+        waiter.cancel('stop')
+        with self.assertRaises(asyncio.CancelledError) as cm:
+            await waiter
+        self.assertEqual(cm.exception.args, ('stop',))
+        self.assertTrue(self.children[0].cancelled())
+
+    async def test_timeout(self):
+        slow = await self.started(value(1, 10))
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(0.01):
+                async with asyncio.as_done(slow) as tasks:
+                    async for task in tasks:
+                        pass
+        self.assertTrue(self.children[0].cancelled())
+        self.assertEqual(asyncio.current_task().cancelling(), 0)
+
+    async def test_empty(self):
+        async with asyncio.as_done() as tasks:
+            async for task in tasks:
+                self.fail('nothing to yield')
+
+    async def test_rejects_non_coroutines_at_call(self):
+        coro = value(1)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            with self.assertRaisesRegex(TypeError, 'as_done.*int'):
+                asyncio.as_done(coro, 1)
+            del coro
+            gc.collect()
+
+    async def test_misuse(self):
+        cm = asyncio.as_done(value(1))
+        with self.assertRaises(RuntimeError):
+            await anext(cm)
+        async with cm as tasks:
+            with self.assertRaises(RuntimeError):
+                async with cm:
+                    pass
+            await anext(tasks)
+        with self.assertRaises(RuntimeError):
+            await anext(tasks)
+
+    async def test_concurrent_iteration(self):
+        async with asyncio.as_done(value(1, 0.01)) as tasks:
+            first = asyncio.create_task(anext(tasks))
+            await asyncio.sleep(0)
+            with self.assertRaises(RuntimeError):
+                await anext(tasks)
+            self.assertEqual((await first).result(), 1)
+
+
+class AllOfLazyTests(AllOfTests, unittest.IsolatedAsyncioTestCase):
+    pass
+
+
+class AllOfEagerTests(AllOfTests, unittest.IsolatedAsyncioTestCase):
+    eager = True
+
+
+class AllSettledLazyTests(AllSettledTests, unittest.IsolatedAsyncioTestCase):
+    pass
+
+
+class AllSettledEagerTests(AllSettledTests, unittest.IsolatedAsyncioTestCase):
+    eager = True
+
+
+class AnyOfLazyTests(AnyOfTests, unittest.IsolatedAsyncioTestCase):
+    pass
+
+
+class AnyOfEagerTests(AnyOfTests, unittest.IsolatedAsyncioTestCase):
+    eager = True
+
+
+class AsDoneLazyTests(AsDoneTests, unittest.IsolatedAsyncioTestCase):
+    pass
+
+
+class AsDoneEagerTests(AsDoneTests, unittest.IsolatedAsyncioTestCase):
+    eager = True
+
+
+if __name__ == '__main__':
+    unittest.main()

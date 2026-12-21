@@ -2,13 +2,21 @@
 
 
 __all__ = ('BrokenBarrierError',
-           'CancelledError', 'InvalidStateError', 'TimeoutError',
+           'CancelledError', 'ChildCancelledError',
+           'InvalidStateError', 'TimeoutError',
            'IncompleteReadError', 'LimitOverrunError',
            'SendfileNotAvailableError')
 
 
 class CancelledError(BaseException):
     """The Future or Task was cancelled."""
+
+
+class ChildCancelledError(Exception):
+    """A child task was cancelled by someone other than its owner.
+
+    The child's CancelledError is chained as __cause__.
+    """
 
 
 TimeoutError = TimeoutError  # make local alias for the standard exception
