@@ -2,7 +2,7 @@
 # license: PSFL.
 
 
-__all__ = ("TaskGroup", "AsDone", "all_of", "all_settled", "any_of", "as_done")
+__all__ = ("TaskGroup", "AsDone", "all_done", "all_of", "any_of", "as_done")
 
 import collections
 import functools
@@ -45,7 +45,7 @@ class TaskGroup:
         # Used by all_of(): a child cancelled while the group is not
         # aborting is a failure, not a silent skip.
         self._child_cancel_fails = False
-        # Used by all_settled() and any_of(): child exceptions stay in
+        # Used by all_done(), any_of() and as_done(): child exceptions stay in
         # their tasks.  SystemExit and KeyboardInterrupt still propagate.
         self._keep_child_errors = False
 
@@ -408,7 +408,7 @@ async def all_of(*coros):
     return [task.result() for task in children]
 
 
-async def all_settled(*coros):
+async def all_done(*coros):
     """Run coroutines concurrently until all of them are done.
 
     Return the finished tasks in argument order.  A child's exception
@@ -416,7 +416,7 @@ async def all_settled(*coros):
     awaiting task is cancelled, the children are cancelled and awaited
     first.
     """
-    _check_coros('all_settled', coros)
+    _check_coros('all_done', coros)
     group = TaskGroup()
     group._keep_child_errors = True
     async with group:

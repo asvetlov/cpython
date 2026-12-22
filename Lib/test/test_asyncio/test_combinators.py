@@ -1,4 +1,4 @@
-"""Tests for asyncio.all_of(), all_settled(), any_of() and as_done()."""
+"""Tests for asyncio.all_done(), all_of(), any_of() and as_done()."""
 
 import asyncio
 import gc
@@ -120,12 +120,12 @@ class AllOfTests(BaseTests):
         self.assertFalse(fut.done())
 
 
-class AllSettledTests(BaseTests):
+class AllDoneTests(BaseTests):
 
     async def test_returns_finished_tasks(self):
         victim = await self.started(value(3, 10))
         waiter = asyncio.create_task(
-            asyncio.all_settled(value(1), fail(MyExc(), 0.02), victim))
+            asyncio.all_done(value(1), fail(MyExc(), 0.02), victim))
         await asyncio.sleep(0.01)
         self.children[0].cancel()
         ok, bad, cancelled = await waiter
@@ -134,21 +134,21 @@ class AllSettledTests(BaseTests):
         self.assertTrue(cancelled.cancelled())
 
     async def test_failure_does_not_cancel_siblings(self):
-        res = await asyncio.all_settled(fail(MyExc()), value(2, 0.02))
+        res = await asyncio.all_done(fail(MyExc()), value(2, 0.02))
         self.assertEqual(res[1].result(), 2)
 
     async def test_no_unretrieved_exception_warning(self):
         loop = asyncio.get_running_loop()
         logged = []
         loop.set_exception_handler(lambda loop, ctx: logged.append(ctx))
-        await asyncio.all_settled(fail(MyExc()))
+        await asyncio.all_done(fail(MyExc()))
         gc.collect()
         await asyncio.sleep(0)
         self.assertEqual(logged, [])
 
     async def test_awaiter_cancelled(self):
         slow = await self.started(value(1, 10))
-        waiter = asyncio.create_task(asyncio.all_settled(slow))
+        waiter = asyncio.create_task(asyncio.all_done(slow))
         await asyncio.sleep(0.01)
         waiter.cancel()
         with self.assertRaises(asyncio.CancelledError):
@@ -156,7 +156,7 @@ class AllSettledTests(BaseTests):
         self.assertTrue(self.children[0].cancelled())
 
     async def test_empty(self):
-        self.assertEqual(await asyncio.all_settled(), [])
+        self.assertEqual(await asyncio.all_done(), [])
 
 
 class AnyOfTests(BaseTests):
@@ -363,11 +363,11 @@ class AllOfEagerTests(AllOfTests, unittest.IsolatedAsyncioTestCase):
     eager = True
 
 
-class AllSettledLazyTests(AllSettledTests, unittest.IsolatedAsyncioTestCase):
+class AllDoneLazyTests(AllDoneTests, unittest.IsolatedAsyncioTestCase):
     pass
 
 
-class AllSettledEagerTests(AllSettledTests, unittest.IsolatedAsyncioTestCase):
+class AllDoneEagerTests(AllDoneTests, unittest.IsolatedAsyncioTestCase):
     eager = True
 
 
