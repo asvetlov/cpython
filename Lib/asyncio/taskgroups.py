@@ -181,6 +181,10 @@ class TaskGroup:
             elif propagate_cancellation_error is None:
                 # gh-155433: the remaining cancellation is not ours, don't drop it
                 propagate_cancellation_error = pending_cancellation_error
+        elif et is None and propagate_cancellation_error is None:
+            # any_of() and as_done() abort the group without cancelling the
+            # parent task, so a cancellation that arrived later is not ours.
+            propagate_cancellation_error = pending_cancellation_error
 
         # Propagate CancelledError if there is one, except if there
         # are other errors -- those have priority.
@@ -443,7 +447,11 @@ async def any_of(*coros):
         if (winner is None and not task.cancelled()
                 and task.exception() is None):
             winner = index
-            group.cancel()
+            # Don't use group.cancel(): it also cancels the awaiting task,
+            # and if that task is already being cancelled the group
+            # re-raises CancelledError and loses the winner.
+            if not group._aborting:
+                group._abort()
 
     async with group:
         children = []
@@ -504,9 +512,16 @@ class AsDone:
         group._keep_child_errors = True
         await group.__aenter__()
         self._group = group
-        coros, self._coros = self._coros, None
-        for coro in coros:
-            group.create_task(coro).add_done_callback(self._on_done)
+        coros, self._coros = iter(self._coros), None
+        try:
+            for coro in coros:
+                group.create_task(coro).add_done_callback(self._on_done)
+        except BaseException as exc:
+            # __aexit__() is not called if __aenter__() fails: clean up here.
+            for coro in coros:
+                coro.close()
+            await self.__aexit__(type(exc), exc, None)
+            raise
         return self
 
     async def __aexit__(self, et, exc, tb):
@@ -514,6 +529,9 @@ class AsDone:
         group = self._group
         self._exited = True
         self._done.clear()
+        if self._waiter is not None and not self._waiter.done():
+            # Another task is iterating; don't leave it waiting forever.
+            self._waiter.set_result(None)
         # Leaving the block, by break or otherwise, cancels what is left.
         if not group._aborting:
             group._abort()
@@ -521,7 +539,14 @@ class AsDone:
             return await group.__aexit__(et, exc, None)
         # Children's errors stay in their tasks, so an error from the
         # block is the only one to report: raise it as is, not grouped.
-        await group.__aexit__(None, None, None)
+        parent_task = group._parent_task
+        try:
+            await group.__aexit__(None, None, None)
+        except exceptions.CancelledError:
+            # The error from the block has priority.  Like TaskGroup,
+            # re-cancel the task, keeping the cancel count stable.
+            parent_task.uncancel()
+            parent_task.cancel()
         return False
 
     def cancel(self):
@@ -549,21 +574,30 @@ class AsDone:
         return self
 
     async def __anext__(self):
+        self._check_active()
+        # A cancelled waiter belongs to a task that is no longer iterating.
+        if self._waiter is not None and not self._waiter.cancelled():
+            raise RuntimeError('as_done() is already being iterated')
+        if not self._remaining:
+            raise StopAsyncIteration
+        if not self._done:
+            # Keep the waiter until this task resumes, so that nobody else
+            # can take the result that wakes it.
+            self._waiter = waiter = self._group._loop.create_future()
+            try:
+                await waiter
+            finally:
+                if self._waiter is waiter:
+                    self._waiter = None
+            # The block may have exited in the meantime.
+            self._check_active()
+        self._remaining -= 1
+        return self._done.popleft()
+
+    def _check_active(self):
         if self._group is None or self._exited:
             raise RuntimeError(
                 'as_done() can only be iterated inside its "async with" block')
-        if not self._remaining:
-            raise StopAsyncIteration
-        while not self._done:
-            if self._waiter is not None:
-                raise RuntimeError('as_done() is already being iterated')
-            self._waiter = self._group._loop.create_future()
-            try:
-                await self._waiter
-            finally:
-                self._waiter = None
-        self._remaining -= 1
-        return self._done.popleft()
 
 
 def as_done(*coros):

@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import inspect
 import unittest
 import warnings
 
@@ -22,6 +23,13 @@ async def value(v, delay=0):
 async def fail(exc, delay=0):
     await asyncio.sleep(delay)
     raise exc
+
+
+async def slow_cleanup(delay=0.05):
+    try:
+        await asyncio.sleep(10)
+    finally:
+        await asyncio.sleep(delay)
 
 
 class BaseTests:
@@ -212,6 +220,30 @@ class AnyOfTests(BaseTests):
         with self.assertRaises(asyncio.CancelledError):
             await waiter
 
+    async def test_awaiter_cancelled_while_losers_finish(self):
+        waiter = asyncio.create_task(
+            asyncio.any_of(value(1), slow_cleanup()))
+        await asyncio.sleep(0.01)
+        waiter.cancel('stop')
+        with self.assertRaises(asyncio.CancelledError) as cm:
+            await waiter
+        self.assertEqual(cm.exception.args, ('stop',))
+
+    async def test_in_task_being_cancelled(self):
+        # The winner is returned even if the awaiter has a cancellation
+        # that is already delivered, as in cleanup code.
+        async def body():
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                res = await asyncio.any_of(value(1), value(2, 10))
+                return res, asyncio.current_task().cancelling()
+
+        waiter = asyncio.create_task(body())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        self.assertEqual(await waiter, ((0, 1), 1))
+
 
 class AsDoneTests(BaseTests):
 
@@ -368,6 +400,124 @@ class AsDoneTests(BaseTests):
             with self.assertRaises(RuntimeError):
                 await anext(done_tasks)
             self.assertEqual((await first).result(), 1)
+
+    async def test_concurrent_iteration_cannot_steal_result(self):
+        loop = asyncio.get_running_loop()
+        gate = loop.create_future()
+
+        async def child():
+            await gate
+            return 1
+
+        async with asyncio.as_done(child()) as done_tasks:
+            first = asyncio.create_task(anext(done_tasks))
+            await asyncio.sleep(0)
+            gate.set_result(None)
+            # Run after the child is done but before the first reader resumes.
+            while 'ready' not in repr(done_tasks):
+                await asyncio.sleep(0)
+                if first.done():
+                    break
+                with self.assertRaises(RuntimeError):
+                    await anext(done_tasks)
+            async with asyncio.timeout(10):
+                self.assertEqual((await first).result(), 1)
+
+    async def test_iterate_after_cancelling_reader(self):
+        async with asyncio.as_done(value(1, 0.01)) as done_tasks:
+            reader = asyncio.create_task(anext(done_tasks))
+            await asyncio.sleep(0)
+            reader.cancel()
+            task = await anext(done_tasks)
+            self.assertEqual(task.result(), 1)
+            self.assertTrue(reader.cancelled())
+
+    async def test_reader_in_other_task_fails_on_exit(self):
+        async with asyncio.as_done(value(1, 10)) as done_tasks:
+            reader = asyncio.create_task(anext(done_tasks))
+            await asyncio.sleep(0)
+        async with asyncio.timeout(10):
+            with self.assertRaises(RuntimeError):
+                await reader
+
+    async def check_cancelled_during_exit(self, body, exc_type):
+        # Cancel the task while the block waits for its children.
+        async def run():
+            nonlocal resumed
+            with self.assertRaises(exc_type):
+                await body()
+            await asyncio.sleep(0)
+            resumed = True
+
+        resumed = False
+        waiter = asyncio.create_task(run())
+        await asyncio.sleep(0.01)
+        waiter.cancel('stop')
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        self.assertFalse(resumed)
+        self.assertEqual(waiter.cancelling(), 1)
+
+    async def test_cancelled_during_exit_after_break(self):
+        async def run(cancel):
+            async with asyncio.as_done(value(0), slow_cleanup()) as done_tasks:
+                async for task in done_tasks:
+                    if cancel:
+                        done_tasks.cancel()
+                    break
+
+        for cancel in False, True:
+            with self.subTest(cancel=cancel):
+                waiter = asyncio.create_task(run(cancel))
+                await asyncio.sleep(0.01)
+                waiter.cancel('stop')
+                with self.assertRaises(asyncio.CancelledError) as cm:
+                    await waiter
+                self.assertEqual(cm.exception.args, ('stop',))
+
+    async def test_cancelled_during_exit_after_error(self):
+        async def body():
+            async with asyncio.as_done(value(0), slow_cleanup()) as done_tasks:
+                await anext(done_tasks)
+                raise MyExc
+
+        # The error propagates, and the next await is cancelled.
+        await self.check_cancelled_during_exit(body, MyExc)
+
+    async def test_timeout_during_exit(self):
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(0.01):
+                async with asyncio.as_done(
+                        value(0), slow_cleanup()) as done_tasks:
+                    await anext(done_tasks)
+        self.assertEqual(asyncio.current_task().cancelling(), 0)
+
+    async def test_failed_enter_cleans_up(self):
+        loop = asyncio.get_running_loop()
+        factory = loop.get_task_factory() or asyncio.Task
+        created = []
+
+        def failing_factory(loop, coro, **kwargs):
+            if created:
+                coro.close()
+                raise MyExc
+            created.append(factory(loop=loop, coro=coro, **kwargs)
+                           if factory is asyncio.Task
+                           else factory(loop, coro, **kwargs))
+            return created[0]
+
+        last = value(3)
+        cm = asyncio.as_done(value(1, 10), value(2), last)
+        loop.set_task_factory(failing_factory)
+        try:
+            with self.assertRaises(MyExc):
+                async with cm:
+                    self.fail('entered')
+        finally:
+            loop.set_task_factory(None)
+        self.assertTrue(created[0].cancelled())
+        self.assertEqual(inspect.getcoroutinestate(last),
+                         inspect.CORO_CLOSED)
 
 
 class AllOfLazyTests(AllOfTests, unittest.IsolatedAsyncioTestCase):
