@@ -111,8 +111,10 @@ class AllOfTests(BaseTests):
         fut = asyncio.get_running_loop().create_future()
         with warnings.catch_warnings():
             warnings.simplefilter('error', RuntimeWarning)
-            with self.assertRaisesRegex(TypeError, 'all_of.*Future'):
-                await asyncio.all_of(coro, fut)
+            msg = (r'^all_of\(\) expects coroutines, '
+                   r'not Future \(argument 2\), int \(argument 3\)$')
+            with self.assertRaisesRegex(TypeError, msg):
+                await asyncio.all_of(coro, fut, 1)
             del coro
             gc.collect()
         self.assertFalse(fut.done())
@@ -297,7 +299,8 @@ class AsDoneTests(BaseTests):
         coro = value(1)
         with warnings.catch_warnings():
             warnings.simplefilter('error', RuntimeWarning)
-            with self.assertRaisesRegex(TypeError, 'as_done.*int'):
+            with self.assertRaisesRegex(
+                    TypeError, r'as_done\(\) .* int \(argument 2\)$'):
                 asyncio.as_done(coro, 1)
             del coro
             gc.collect()

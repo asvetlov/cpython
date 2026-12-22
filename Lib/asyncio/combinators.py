@@ -15,15 +15,16 @@ from . import taskgroups
 
 
 def _check_coros(func, coros):
-    for coro in coros:
-        if not coroutines.iscoroutine(coro):
-            # We own the coroutines once passed in; don't leave them
-            # to warn about never being awaited.
-            for c in coros:
-                if coroutines.iscoroutine(c):
-                    c.close()
-            raise TypeError(f'{func}() expects coroutines, '
-                            f'not {type(coro).__name__}')
+    bad = [f'{type(arg).__name__} (argument {i})'
+           for i, arg in enumerate(coros, 1)
+           if not coroutines.iscoroutine(arg)]
+    if bad:
+        # We own the coroutines once passed in; don't leave them
+        # to warn about never being awaited.
+        for coro in coros:
+            if coroutines.iscoroutine(coro):
+                coro.close()
+        raise TypeError(f'{func}() expects coroutines, not {", ".join(bad)}')
 
 
 async def all_of(*coros):
