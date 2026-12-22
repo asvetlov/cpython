@@ -218,8 +218,8 @@ class AsDoneTests(BaseTests):
     async def test_completion_order(self):
         got = []
         async with asyncio.as_done(
-                value(1, 0.03), value(2, 0.01), value(3, 0.02)) as tasks:
-            async for task in tasks:
+                value(1, 0.03), value(2, 0.01), value(3, 0.02)) as done_tasks:
+            async for task in done_tasks:
                 got.append(task.result())
         self.assertEqual(got, [2, 3, 1])
 
@@ -227,8 +227,8 @@ class AsDoneTests(BaseTests):
         victim = await self.started(value(3, 10))
         got = []
         async with asyncio.as_done(
-                fail(MyExc()), victim, value(2, 0.02)) as tasks:
-            async for task in tasks:
+                fail(MyExc()), victim, value(2, 0.02)) as done_tasks:
+            async for task in done_tasks:
                 if not self.children[0].done():
                     self.children[0].cancel()
                 got.append(task)
@@ -238,8 +238,8 @@ class AsDoneTests(BaseTests):
 
     async def test_break_cancels_the_rest(self):
         slow = await self.started(value(1, 10))
-        async with asyncio.as_done(value(0), slow) as tasks:
-            async for task in tasks:
+        async with asyncio.as_done(value(0), slow) as done_tasks:
+            async for task in done_tasks:
                 break
         self.assertEqual(task.result(), 0)
         self.assertTrue(self.children[0].cancelled())
@@ -248,8 +248,9 @@ class AsDoneTests(BaseTests):
         loop = asyncio.get_running_loop()
         logged = []
         loop.set_exception_handler(lambda loop, ctx: logged.append(ctx))
-        async with asyncio.as_done(value(0), fail(MyExc(), 0.01)) as tasks:
-            async for task in tasks:
+        async with asyncio.as_done(
+                value(0), fail(MyExc(), 0.01)) as done_tasks:
+            async for task in done_tasks:
                 await asyncio.sleep(0.02)
                 break
         gc.collect()
@@ -259,8 +260,8 @@ class AsDoneTests(BaseTests):
     async def test_body_error_is_not_grouped(self):
         slow = await self.started(value(1, 10))
         with self.assertRaises(MyExc):
-            async with asyncio.as_done(value(0), slow) as tasks:
-                async for task in tasks:
+            async with asyncio.as_done(value(0), slow) as done_tasks:
+                async for task in done_tasks:
                     raise MyExc
         self.assertTrue(self.children[0].cancelled())
 
@@ -268,8 +269,8 @@ class AsDoneTests(BaseTests):
         slow = await self.started(value(1, 10))
 
         async def body():
-            async with asyncio.as_done(slow) as tasks:
-                async for task in tasks:
+            async with asyncio.as_done(slow) as done_tasks:
+                async for task in done_tasks:
                     pass
 
         waiter = asyncio.create_task(body())
@@ -284,15 +285,15 @@ class AsDoneTests(BaseTests):
         slow = await self.started(value(1, 10))
         with self.assertRaises(TimeoutError):
             async with asyncio.timeout(0.01):
-                async with asyncio.as_done(slow) as tasks:
-                    async for task in tasks:
+                async with asyncio.as_done(slow) as done_tasks:
+                    async for task in done_tasks:
                         pass
         self.assertTrue(self.children[0].cancelled())
         self.assertEqual(asyncio.current_task().cancelling(), 0)
 
     async def test_empty(self):
-        async with asyncio.as_done() as tasks:
-            async for task in tasks:
+        async with asyncio.as_done() as done_tasks:
+            async for task in done_tasks:
                 self.fail('nothing to yield')
 
     async def test_rejects_non_coroutines_at_call(self):
@@ -310,21 +311,21 @@ class AsDoneTests(BaseTests):
         self.assertIsInstance(cm, asyncio.AsDone)
         with self.assertRaises(RuntimeError):
             await anext(cm)
-        async with cm as tasks:
+        async with cm as done_tasks:
             with self.assertRaises(RuntimeError):
                 async with cm:
                     pass
-            await anext(tasks)
+            await anext(done_tasks)
         with self.assertRaises(RuntimeError):
-            await anext(tasks)
+            await anext(done_tasks)
 
     async def test_cancel_drains_every_child(self):
         slow = await self.started(value(3, 10))
         got = []
-        async with asyncio.as_done(value(1), value(2), slow) as tasks:
-            async for task in tasks:
+        async with asyncio.as_done(value(1), value(2), slow) as done_tasks:
+            async for task in done_tasks:
                 if not got:
-                    tasks.cancel()
+                    done_tasks.cancel()
                 got.append(task)
             # Not cancelled itself: the block can still await.
             await asyncio.sleep(0)
@@ -334,24 +335,38 @@ class AsDoneTests(BaseTests):
         self.assertTrue(got[2].cancelled())
         self.assertEqual(asyncio.current_task().cancelling(), 0)
 
+    async def test_repr(self):
+        cm = asyncio.as_done(value(1), value(2, delay=10))
+        self.assertEqual(repr(cm), '<AsDone [created] remaining=2>')
+        async with cm as done_tasks:
+            self.assertEqual(repr(cm), '<AsDone [entered] remaining=2>')
+            await asyncio.sleep(0.01)
+            self.assertEqual(repr(cm),
+                             '<AsDone [entered] remaining=2 ready=1>')
+            await anext(done_tasks)
+            self.assertEqual(repr(cm), '<AsDone [entered] remaining=1>')
+            done_tasks.cancel()
+            self.assertEqual(repr(cm), '<AsDone [cancelling] remaining=1>')
+        self.assertEqual(repr(cm), '<AsDone [exited] remaining=1>')
+
     async def test_cancel_is_idempotent(self):
         cm = asyncio.as_done(value(1))
         with self.assertRaises(RuntimeError):
             cm.cancel()
-        async with cm as tasks:
-            tasks.cancel()
-            tasks.cancel()
-            [task] = [t async for t in tasks]
-        tasks.cancel()
+        async with cm as done_tasks:
+            done_tasks.cancel()
+            done_tasks.cancel()
+            [task] = [t async for t in done_tasks]
+        done_tasks.cancel()
         # An eager child may have finished before cancel() was called.
         self.assertTrue(task.cancelled() or task.result() == 1)
 
     async def test_concurrent_iteration(self):
-        async with asyncio.as_done(value(1, 0.01)) as tasks:
-            first = asyncio.create_task(anext(tasks))
+        async with asyncio.as_done(value(1, 0.01)) as done_tasks:
+            first = asyncio.create_task(anext(done_tasks))
             await asyncio.sleep(0)
             with self.assertRaises(RuntimeError):
-                await anext(tasks)
+                await anext(done_tasks)
             self.assertEqual((await first).result(), 1)
 
 

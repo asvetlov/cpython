@@ -480,6 +480,23 @@ class AsDone:
         self._waiter = None
         self._remaining = len(coros)
 
+    def __repr__(self):
+        if self._group is None:
+            state = 'created'
+        elif self._exited:
+            state = 'exited'
+        elif self._group._aborting:
+            state = 'cancelling'
+        else:
+            state = 'entered'
+        info = ['']
+        if self._remaining:
+            info.append(f'remaining={self._remaining}')
+        if self._done:
+            info.append(f'ready={len(self._done)}')
+        info_str = ' '.join(info)
+        return f'<AsDone [{state}]{info_str}>'
+
     async def __aenter__(self):
         if self._group is not None:
             raise RuntimeError('as_done() has already been entered')
@@ -552,14 +569,14 @@ class AsDone:
 def as_done(*coros):
     """Run coroutines concurrently and yield their tasks as they finish.
 
-        async with asyncio.as_done(coro1, coro2) as tasks:
-            async for task in tasks:
+        async with asyncio.as_done(coro1, coro2) as done_tasks:
+            async for task in done_tasks:
                 ...
 
     A child's exception or cancellation stays in its task and is never
     raised here.  Leaving the block, for any reason, cancels the
     unfinished children and waits for them.  To stop early but still
     see every result, for example to close the losers of a race, call
-    tasks.cancel() and keep iterating.
+    done_tasks.cancel() and keep iterating.
     """
     return AsDone(coros)
