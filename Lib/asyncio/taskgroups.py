@@ -428,7 +428,7 @@ async def all_done(*coros):
     Return the finished tasks in argument order.  A child's exception
     or cancellation stays in its task and is never raised here.  If the
     awaiting task is cancelled, the children are cancelled and awaited
-    first.
+    first.  In that case their exceptions are discarded.
     """
     _check_coros('all_done', coros)
     group = TaskGroup()
@@ -441,9 +441,11 @@ async def all_done(*coros):
 async def any_of(*coros):
     """Return (index, result) of the first coroutine to succeed.
 
-    The other children are cancelled and awaited.  If every child
-    fails, the failures are raised as an ExceptionGroup; a child
-    cancelled from outside counts as a failure (ChildCancelledError).
+    The other children are cancelled and awaited.  If a child succeeds,
+    the other children's exceptions are discarded; use as_done() to see
+    them.  If every child fails, the failures are raised as an
+    ExceptionGroup; a child cancelled from outside counts as a failure
+    (ChildCancelledError).
     """
     _check_coros('any_of', coros)
     if not coros:
