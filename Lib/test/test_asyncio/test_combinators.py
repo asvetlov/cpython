@@ -248,9 +248,16 @@ class AnyOfTests(BaseTests):
 class AsDoneTests(BaseTests):
 
     async def test_completion_order(self):
+        async def step(v, ready, following):
+            await ready.wait()
+            following.set()
+            return v
+
+        a, b, c, d = [asyncio.Event() for _ in range(4)]
+        a.set()
         got = []
         async with asyncio.as_done(
-                value(1, 0.03), value(2, 0.01), value(3, 0.02)) as done_tasks:
+                step(1, c, d), step(2, a, b), step(3, b, c)) as done_tasks:
             async for task in done_tasks:
                 got.append(task.result())
         self.assertEqual(got, [2, 3, 1])
