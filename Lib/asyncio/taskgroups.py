@@ -392,6 +392,19 @@ def _check_coros(func, coros):
         raise TypeError(f'{func}() expects coroutines, not {", ".join(bad)}')
 
 
+def _create_children(group, coros):
+    children = []
+    try:
+        for coro in coros:
+            children.append(group.create_task(coro))
+    except BaseException:
+        # Close the coroutines that didn't become tasks.
+        for coro in coros[len(children):]:
+            coro.close()
+        raise
+    return children
+
+
 async def all_of(*coros):
     """Run coroutines concurrently and return their results in order.
 
@@ -405,7 +418,7 @@ async def all_of(*coros):
     group = TaskGroup()
     group._child_cancel_fails = True
     async with group:
-        children = [group.create_task(coro) for coro in coros]
+        children = _create_children(group, coros)
     return [task.result() for task in children]
 
 
@@ -421,7 +434,7 @@ async def all_done(*coros):
     group = TaskGroup()
     group._keep_child_errors = True
     async with group:
-        children = [group.create_task(coro) for coro in coros]
+        children = _create_children(group, coros)
     return children
 
 
@@ -451,11 +464,9 @@ async def any_of(*coros):
                 group._abort()
 
     async with group:
-        children = []
-        for index, coro in enumerate(coros):
-            task = group.create_task(coro)
+        children = _create_children(group, coros)
+        for index, task in enumerate(children):
             task.add_done_callback(functools.partial(on_done, index))
-            children.append(task)
         del task
     if winner is not None:
         return winner, children[winner].result()
@@ -486,10 +497,10 @@ class AsDone:
         self._remaining = len(coros)
 
     def __repr__(self):
-        if self._group is None:
-            state = 'created'
-        elif self._exited:
+        if self._exited:
             state = 'exited'
+        elif self._group is None:
+            state = 'created'
         elif self._group._aborting:
             state = 'cancelling'
         else:
@@ -503,22 +514,21 @@ class AsDone:
         return f'<AsDone [{state}]{info_str}>'
 
     async def __aenter__(self):
-        if self._group is not None:
-            raise RuntimeError('as_done() has already been entered')
+        if self._group is not None or self._exited:
+            raise RuntimeError('as_done() has already been used')
         group = TaskGroup()
         group._keep_child_errors = True
         await group.__aenter__()
         self._group = group
-        coros, self._coros = iter(self._coros), None
+        coros, self._coros = self._coros, None
         try:
-            for coro in coros:
-                group.create_task(coro).add_done_callback(self._on_done)
+            children = _create_children(group, coros)
         except BaseException as exc:
             # __aexit__() is not called if __aenter__() fails: clean up here.
-            for coro in coros:
-                coro.close()
             await self.__aexit__(type(exc), exc, None)
             raise
+        for task in children:
+            task.add_done_callback(self._on_done)
         return self
 
     async def __aexit__(self, et, exc, tb):
@@ -576,6 +586,13 @@ class AsDone:
         return self
 
     async def __anext__(self):
+        if self._group is None and not self._exited:
+            # "async for" without "async with": the error below is enough,
+            # don't let the coroutines warn about never being awaited.
+            self._exited = True
+            coros, self._coros = self._coros, None
+            for coro in coros:
+                coro.close()
         self._check_active()
         # A cancelled waiter belongs to a task that is no longer iterating.
         if self._waiter is not None and not self._waiter.cancelled():

@@ -147,6 +147,40 @@ class AllOfTests(BaseTests):
                 self.assertIsNone(ref())
 
 
+    async def test_failed_task_creation_cleans_up(self):
+        async def as_done(*coros):
+            async with asyncio.as_done(*coros):
+                self.fail('entered')
+
+        loop = asyncio.get_running_loop()
+        old_factory = loop.get_task_factory()
+
+        def failing_factory(loop, coro, **kwargs):
+            if created:
+                raise MyExc
+            if old_factory is None:
+                task = asyncio.Task(coro, loop=loop, **kwargs)
+            else:
+                task = old_factory(loop, coro, **kwargs)
+            created.append(task)
+            return task
+
+        for func in asyncio.all_of, asyncio.all_done, asyncio.any_of, as_done:
+            with self.subTest(func=func.__name__):
+                created = []
+                coros = [value(1, 10), value(2), value(3)]
+                loop.set_task_factory(failing_factory)
+                try:
+                    with self.assertRaises((MyExc, ExceptionGroup)):
+                        await func(*coros)
+                finally:
+                    loop.set_task_factory(old_factory)
+                self.assertTrue(created[0].cancelled())
+                for coro in coros:
+                    self.assertEqual(inspect.getcoroutinestate(coro),
+                                     inspect.CORO_CLOSED)
+
+
 class AllDoneTests(BaseTests):
 
     async def test_returns_finished_tasks(self):
@@ -367,8 +401,6 @@ class AsDoneTests(BaseTests):
     async def test_misuse(self):
         cm = asyncio.as_done(value(1))
         self.assertIsInstance(cm, asyncio.AsDone)
-        with self.assertRaises(RuntimeError):
-            await anext(cm)
         async with cm as done_tasks:
             with self.assertRaises(RuntimeError):
                 async with cm:
@@ -376,6 +408,21 @@ class AsDoneTests(BaseTests):
             await anext(done_tasks)
         with self.assertRaises(RuntimeError):
             await anext(done_tasks)
+
+    async def test_iterate_without_entering(self):
+        coros = [value(1), value(2)]
+        cm = asyncio.as_done(*coros)
+        with self.assertRaisesRegex(RuntimeError, 'async with'):
+            async for task in cm:
+                self.fail('not entered')
+        for coro in coros:
+            self.assertEqual(inspect.getcoroutinestate(coro),
+                             inspect.CORO_CLOSED)
+        with self.assertRaises(RuntimeError):
+            await anext(cm)
+        with self.assertRaises(RuntimeError):
+            async with cm:
+                self.fail('entered after a failed iteration')
 
     async def test_cancel_drains_every_child(self):
         slow = await self.started(value(3, 10))
@@ -540,33 +587,6 @@ class AsDoneTests(BaseTests):
                     ref = weakref.ref(e if e.__cause__ is None
                                       else e.__cause__)
                 self.assertIsNone(ref())
-
-    async def test_failed_enter_cleans_up(self):
-        loop = asyncio.get_running_loop()
-        factory = loop.get_task_factory() or asyncio.Task
-        created = []
-
-        def failing_factory(loop, coro, **kwargs):
-            if created:
-                coro.close()
-                raise MyExc
-            created.append(factory(loop=loop, coro=coro, **kwargs)
-                           if factory is asyncio.Task
-                           else factory(loop, coro, **kwargs))
-            return created[0]
-
-        last = value(3)
-        cm = asyncio.as_done(value(1, 10), value(2), last)
-        loop.set_task_factory(failing_factory)
-        try:
-            with self.assertRaises(MyExc):
-                async with cm:
-                    self.fail('entered')
-        finally:
-            loop.set_task_factory(None)
-        self.assertTrue(created[0].cancelled())
-        self.assertEqual(inspect.getcoroutinestate(last),
-                         inspect.CORO_CLOSED)
 
 
 class AllOfLazyTests(AllOfTests, unittest.IsolatedAsyncioTestCase):
