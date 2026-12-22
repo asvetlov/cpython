@@ -369,14 +369,11 @@ class TaskGroup:
 
 
 def _child_cancelled_error(task):
-    try:
-        task.result()
-    except exceptions.CancelledError as cancelled:
-        err = exceptions.ChildCancelledError(f'{task!r} was cancelled')
-        err.__cause__ = cancelled
-        return err
-    finally:
-        task = None
+    err = exceptions.ChildCancelledError(f'{task!r} was cancelled')
+    # Don't get it by calling task.result(): the traceback would refer to
+    # this frame, which refers to err, and that is a reference cycle.
+    err.__cause__ = task._make_cancelled_error()
+    return err
 
 
 # Structured task combinators.  Each one creates and owns its child
@@ -535,19 +532,24 @@ class AsDone:
         # Leaving the block, by break or otherwise, cancels what is left.
         if not group._aborting:
             group._abort()
-        if et is None or issubclass(et, exceptions.CancelledError):
-            return await group.__aexit__(et, exc, None)
-        # Children's errors stay in their tasks, so an error from the
-        # block is the only one to report: raise it as is, not grouped.
         parent_task = group._parent_task
         try:
-            await group.__aexit__(None, None, None)
-        except exceptions.CancelledError:
-            # The error from the block has priority.  Like TaskGroup,
-            # re-cancel the task, keeping the cancel count stable.
-            parent_task.uncancel()
-            parent_task.cancel()
-        return False
+            if et is None or issubclass(et, exceptions.CancelledError):
+                return await group.__aexit__(et, exc, None)
+            # Children's errors stay in their tasks, so an error from the
+            # block is the only one to report: raise it as is, not grouped.
+            try:
+                await group.__aexit__(None, None, None)
+            except exceptions.CancelledError:
+                # The error from the block has priority.  Like TaskGroup,
+                # re-cancel the task, keeping the cancel count stable.
+                parent_task.uncancel()
+                parent_task.cancel()
+            return False
+        finally:
+            # Prevent reference cycles through the traceback, like TaskGroup.
+            exc = None
+            parent_task = None
 
     def cancel(self):
         """Cancel the children that are still running.

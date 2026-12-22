@@ -5,6 +5,8 @@ import gc
 import inspect
 import unittest
 import warnings
+import weakref
+from test.support import disable_gc
 
 
 def tearDownModule():
@@ -23,6 +25,12 @@ async def value(v, delay=0):
 async def fail(exc, delay=0):
     await asyncio.sleep(delay)
     raise exc
+
+
+async def cancelled():
+    # As if cancelled from outside, but without another task.
+    asyncio.current_task().cancel('external')
+    await asyncio.sleep(0)
 
 
 async def slow_cleanup(delay=0.05):
@@ -126,6 +134,17 @@ class AllOfTests(BaseTests):
             del coro
             gc.collect()
         self.assertFalse(fut.done())
+
+    async def test_child_cancelled_no_refcycles(self):
+        for func in asyncio.all_of, asyncio.any_of:
+            with self.subTest(func=func.__name__), disable_gc():
+                try:
+                    await func(cancelled())
+                except* asyncio.ChildCancelledError as eg:
+                    ref = weakref.ref(eg.exceptions[0])
+                    self.assertEqual(eg.exceptions[0].__cause__.args,
+                                     ('external',))
+                self.assertIsNone(ref())
 
 
 class AllDoneTests(BaseTests):
@@ -501,6 +520,26 @@ class AsDoneTests(BaseTests):
                         value(0), slow_cleanup()) as done_tasks:
                     await anext(done_tasks)
         self.assertEqual(asyncio.current_task().cancelling(), 0)
+
+    @unittest.skipIf(asyncio.Future is asyncio.futures._PyFuture,
+                     'the pure-Python Future creates reference cycles')
+    async def test_no_refcycles(self):
+        async def body(fail):
+            async with asyncio.as_done(value(1, 10)) as done_tasks:
+                if fail:
+                    raise MyExc
+                await anext(done_tasks)
+
+        # A CancelledError and another error both propagate from __aexit__().
+        for exc_type in TimeoutError, MyExc:
+            with self.subTest(exc_type=exc_type), disable_gc():
+                try:
+                    async with asyncio.timeout(0.01):
+                        await body(exc_type is MyExc)
+                except exc_type as e:
+                    ref = weakref.ref(e if e.__cause__ is None
+                                      else e.__cause__)
+                self.assertIsNone(ref())
 
     async def test_failed_enter_cleans_up(self):
         loop = asyncio.get_running_loop()
