@@ -307,6 +307,7 @@ class AsDoneTests(BaseTests):
 
     async def test_misuse(self):
         cm = asyncio.as_done(value(1))
+        self.assertIsInstance(cm, asyncio.AsDone)
         with self.assertRaises(RuntimeError):
             await anext(cm)
         async with cm as tasks:
@@ -316,6 +317,34 @@ class AsDoneTests(BaseTests):
             await anext(tasks)
         with self.assertRaises(RuntimeError):
             await anext(tasks)
+
+    async def test_cancel_drains_every_child(self):
+        slow = await self.started(value(3, 10))
+        got = []
+        async with asyncio.as_done(value(1), value(2), slow) as tasks:
+            async for task in tasks:
+                if not got:
+                    tasks.cancel()
+                got.append(task)
+            # Not cancelled itself: the block can still await.
+            await asyncio.sleep(0)
+        self.assertEqual(len(got), 3)
+        self.assertEqual(sorted(t.result() for t in got[:2]), [1, 2])
+        self.assertIs(got[2], self.children[0])
+        self.assertTrue(got[2].cancelled())
+        self.assertEqual(asyncio.current_task().cancelling(), 0)
+
+    async def test_cancel_is_idempotent(self):
+        cm = asyncio.as_done(value(1))
+        with self.assertRaises(RuntimeError):
+            cm.cancel()
+        async with cm as tasks:
+            tasks.cancel()
+            tasks.cancel()
+            [task] = [t async for t in tasks]
+        tasks.cancel()
+        # An eager child may have finished before cancel() was called.
+        self.assertTrue(task.cancelled() or task.result() == 1)
 
     async def test_concurrent_iteration(self):
         async with asyncio.as_done(value(1, 0.01)) as tasks:

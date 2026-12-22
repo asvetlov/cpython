@@ -4,7 +4,7 @@ Each one creates and owns its child tasks: when it returns or raises,
 every child is done.
 """
 
-__all__ = ('all_of', 'all_settled', 'any_of', 'as_done')
+__all__ = ('AsDone', 'all_of', 'all_settled', 'any_of', 'as_done')
 
 import collections
 import functools
@@ -99,8 +99,16 @@ async def any_of(*coros):
         errors = None
 
 
-class _AsDone:
+class AsDone:
+    """Asynchronous context manager and iterator returned by as_done().
+
+    Use `as_done()` rather than instantiating this class directly.
+    """
+
+    # Note: the class is final, it is not intended for inheritance.
+
     def __init__(self, coros):
+        _check_coros('as_done', coros)
         self._coros = coros
         self._group = None
         self._exited = False
@@ -134,6 +142,20 @@ class _AsDone:
         # block is the only one to report: raise it as is, not grouped.
         await group.__aexit__(None, None, None)
         return False
+
+    def cancel(self):
+        """Cancel the children that are still running.
+
+        Unlike TaskGroup.cancel(), the task running the block is not
+        cancelled.  Iteration goes on until every child is done, so
+        results that arrive late, and the cancelled tasks, are still
+        yielded and can be cleaned up.  Calling it again, or after
+        the block has exited, does nothing.
+        """
+        if self._group is None:
+            raise RuntimeError('as_done() has not been entered')
+        if not self._group._aborting:
+            self._group._abort()
 
     def _on_done(self, task):
         if self._exited:
@@ -172,7 +194,8 @@ def as_done(*coros):
 
     A child's exception or cancellation stays in its task and is never
     raised here.  Leaving the block, for any reason, cancels the
-    unfinished children and waits for them.
+    unfinished children and waits for them.  To stop early but still
+    see every result, for example to close the losers of a race, call
+    tasks.cancel() and keep iterating.
     """
-    _check_coros('as_done', coros)
-    return _AsDone(coros)
+    return AsDone(coros)
