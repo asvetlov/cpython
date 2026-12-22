@@ -438,6 +438,16 @@ async def all_done(*coros):
     return children
 
 
+def _any_of_done(group, winner, task):
+    if not winner and not task.cancelled() and task.exception() is None:
+        winner.append(task)
+        # Don't use group.cancel(): it also cancels the awaiting task,
+        # and if that task is already being cancelled the group
+        # re-raises CancelledError and loses the winner.
+        if not group._aborting:
+            group._abort()
+
+
 async def any_of(*coros):
     """Return (index, result) of the first coroutine to succeed.
 
@@ -452,26 +462,15 @@ async def any_of(*coros):
         raise ValueError('any_of() requires at least one coroutine')
     group = TaskGroup()
     group._keep_child_errors = True
-    winner = None
-
-    def on_done(index, task):
-        nonlocal winner
-        if (winner is None and not task.cancelled()
-                and task.exception() is None):
-            winner = index
-            # Don't use group.cancel(): it also cancels the awaiting task,
-            # and if that task is already being cancelled the group
-            # re-raises CancelledError and loses the winner.
-            if not group._aborting:
-                group._abort()
-
+    winner = []  # the first child to succeed, if any
     async with group:
         children = _create_children(group, coros)
-        for index, task in enumerate(children):
-            task.add_done_callback(functools.partial(on_done, index))
+        on_done = functools.partial(_any_of_done, group, winner)
+        for task in children:
+            task.add_done_callback(on_done)
         del task
-    if winner is not None:
-        return winner, children[winner].result()
+    if winner:
+        return children.index(winner[0]), winner[0].result()
     errors = [_child_cancelled_error(t) if t.cancelled()
               else t.exception()
               for t in children]
