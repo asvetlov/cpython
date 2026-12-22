@@ -375,11 +375,14 @@ class AsDoneTests(BaseTests):
         self.assertEqual(asyncio.current_task().cancelling(), 0)
 
     async def test_repr(self):
-        cm = asyncio.as_done(value(1), value(2, delay=10))
+        cm = asyncio.as_done(value(1), value(2, delay=3600))
         self.assertEqual(repr(cm), '<AsDone [created] remaining=2>')
         async with cm as done_tasks:
             self.assertEqual(repr(cm), '<AsDone [entered] remaining=2>')
-            await asyncio.sleep(0.01)
+            # Let the first child finish, however slow the machine is.
+            async with asyncio.timeout(10):
+                while 'ready' not in repr(cm):
+                    await asyncio.sleep(0)
             self.assertEqual(repr(cm),
                              '<AsDone [entered] remaining=2 ready=1>')
             await anext(done_tasks)
