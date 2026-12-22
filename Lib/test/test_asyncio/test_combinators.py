@@ -4,7 +4,6 @@ import asyncio
 import gc
 import inspect
 import unittest
-import warnings
 import weakref
 from test.support import disable_gc
 
@@ -125,14 +124,12 @@ class AllOfTests(BaseTests):
     async def test_rejects_non_coroutines(self):
         coro = value(1)
         fut = asyncio.get_running_loop().create_future()
-        with warnings.catch_warnings():
-            warnings.simplefilter('error', RuntimeWarning)
-            msg = (r'^all_of\(\) expects coroutines, '
-                   r'not Future \(argument 2\), int \(argument 3\)$')
-            with self.assertRaisesRegex(TypeError, msg):
-                await asyncio.all_of(coro, fut, 1)
-            del coro
-            gc.collect()
+        msg = (r'^all_of\(\) expects coroutines, '
+               r'not Future \(argument 2\), int \(argument 3\)$')
+        with self.assertRaisesRegex(TypeError, msg):
+            await asyncio.all_of(coro, fut, 1)
+        self.assertEqual(inspect.getcoroutinestate(coro),
+                         inspect.CORO_CLOSED)
         self.assertFalse(fut.done())
 
     async def test_child_cancelled_no_refcycles(self):
@@ -266,12 +263,16 @@ class AnyOfTests(BaseTests):
         # The group cancelling the losers must not swallow a cancellation
         # of the awaiter that arrives at the same time.
         async def winner():
-            await asyncio.sleep(0.01)
-            waiter.cancel()
+            # any_of() adds its callbacks before this task resumes, so the
+            # one added here runs right after they cancel the losers.
+            await asyncio.sleep(0)
+            asyncio.current_task().add_done_callback(
+                lambda task: waiter.cancel('stop'))
             return 1
         waiter = asyncio.create_task(asyncio.any_of(winner(), value(2, 10)))
-        with self.assertRaises(asyncio.CancelledError):
+        with self.assertRaises(asyncio.CancelledError) as cm:
             await waiter
+        self.assertEqual(cm.exception.args, ('stop',))
 
     async def test_awaiter_cancelled_while_losers_finish(self):
         waiter = asyncio.create_task(
@@ -390,13 +391,11 @@ class AsDoneTests(BaseTests):
 
     async def test_rejects_non_coroutines_at_call(self):
         coro = value(1)
-        with warnings.catch_warnings():
-            warnings.simplefilter('error', RuntimeWarning)
-            with self.assertRaisesRegex(
-                    TypeError, r'as_done\(\) .* int \(argument 2\)$'):
-                asyncio.as_done(coro, 1)
-            del coro
-            gc.collect()
+        with self.assertRaisesRegex(
+                TypeError, r'as_done\(\) .* int \(argument 2\)$'):
+            asyncio.as_done(coro, 1)
+        self.assertEqual(inspect.getcoroutinestate(coro),
+                         inspect.CORO_CLOSED)
 
     async def test_misuse(self):
         cm = asyncio.as_done(value(1))
