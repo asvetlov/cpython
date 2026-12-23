@@ -34,32 +34,17 @@ extern "C" {
 #  define Py_tracebacks_MAXFREELIST 8
 
 // Size class freelists: not in the free-threaded build (per-kind mimalloc
-// heaps) nor on 32-bit (no ob_flags).
-#if !defined(Py_GIL_DISABLED) && SIZEOF_VOID_P > 4
+// heaps), on 32-bit (blocks are 8 bytes apart) nor without pymalloc.
+#if !defined(Py_GIL_DISABLED) && SIZEOF_VOID_P > 4 && defined(WITH_PYMALLOC)
 #  define _Py_SIZED_FREELISTS 1
 #endif
-// Classes are 16 bytes apart up to 512 bytes, then Py_SIZED_FREELIST_STEPS
-// per doubling up to Py_SIZED_FREELIST_MAXSIZE, a power of two.
+// The classes match pymalloc's, without its 16-byte one
 #  define Py_SIZED_FREELIST_ALIGN 16
 #  define Py_SIZED_FREELIST_MINSIZE 32
-#  define Py_SIZED_FREELIST_LINEAR_MAX 512
-#  ifndef Py_SIZED_FREELIST_LOG2_STEPS
-#    define Py_SIZED_FREELIST_LOG2_STEPS 2
-#  endif
-#  define Py_SIZED_FREELIST_STEPS (1 << Py_SIZED_FREELIST_LOG2_STEPS)
-#  ifndef Py_SIZED_FREELIST_MAXSIZE
-#    define Py_SIZED_FREELIST_MAXSIZE 512
-#  endif
-#  define Py_SIZED_FREELIST_LINEAR_CLASSES \
-    ((Py_SIZED_FREELIST_LINEAR_MAX - Py_SIZED_FREELIST_MINSIZE) \
-     / Py_SIZED_FREELIST_ALIGN + 1)
-#  define Py_SIZED_FREELIST_DOUBLINGS \
-    ((Py_SIZED_FREELIST_MAXSIZE >= 1024) + (Py_SIZED_FREELIST_MAXSIZE >= 2048) \
-     + (Py_SIZED_FREELIST_MAXSIZE >= 4096) + (Py_SIZED_FREELIST_MAXSIZE >= 8192) \
-     + (Py_SIZED_FREELIST_MAXSIZE >= 16384))
+#  define Py_SIZED_FREELIST_MAXSIZE 512
 #  define Py_SIZED_FREELIST_CLASSES \
-    (Py_SIZED_FREELIST_LINEAR_CLASSES \
-     + Py_SIZED_FREELIST_DOUBLINGS * Py_SIZED_FREELIST_STEPS)
+    ((Py_SIZED_FREELIST_MAXSIZE - Py_SIZED_FREELIST_MINSIZE) \
+     / Py_SIZED_FREELIST_ALIGN + 1)
 // Bytes kept per size class at startup. Collections then move them between
 // classes, keeping the total.
 #  ifndef Py_sized_MAXFREELIST_BYTES
@@ -87,6 +72,10 @@ struct _Py_sized_freelist {
     uint32_t overflows;   // frees that found the list full
     uint32_t underflows;  // allocations that found it empty
     uint32_t quiet;       // collections in a row without an underflow
+    // GC objects taken by the fixed paths minus those they returned, not yet
+    // in the generation 0 count. Synced when the list runs empty, so that
+    // cycles of reused blocks still trigger collections.
+    int32_t gc_pending;
 };
 
 struct _Py_freelists {

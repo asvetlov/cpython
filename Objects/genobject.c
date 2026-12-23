@@ -2261,9 +2261,9 @@ PyTypeObject _PyAsyncGenASend_Type = {
 static PyObject *
 async_gen_asend_new(PyAsyncGenObject *gen, PyObject *sendval)
 {
-    PyAsyncGenASend *ags = _Py_FREELIST_GC_NEW(PyAsyncGenASend,
-                                               async_gen_asends,
-                                               &_PyAsyncGenASend_Type);
+    PyAsyncGenASend *ags = _Py_FREELIST_GC_NEW_RAW(PyAsyncGenASend,
+                                                   async_gen_asends,
+                                                   &_PyAsyncGenASend_Type);
     if (ags == NULL) {
         return NULL;
     }
@@ -2272,7 +2272,7 @@ async_gen_asend_new(PyAsyncGenObject *gen, PyObject *sendval)
     ags->ags_sendval = Py_XNewRef(sendval);
     ags->ags_state = AWAITABLE_STATE_INIT;
 
-    _PyObject_GC_TRACK((PyObject*)ags);
+    _PyObject_GC_TrackNew((PyObject*)ags);
     return (PyObject*)ags;
 }
 
@@ -2347,14 +2347,14 @@ _PyAsyncGenValueWrapperNew(PyThreadState *tstate, PyObject *val)
 {
     assert(val);
 
-    _PyAsyncGenWrappedValue *o = _Py_FREELIST_GC_NEW(
+    _PyAsyncGenWrappedValue *o = _Py_FREELIST_GC_NEW_RAW(
         _PyAsyncGenWrappedValue, async_gens, &_PyAsyncGenWrappedValue_Type);
     if (o == NULL) {
         return NULL;
     }
     assert(_PyAsyncGenWrappedValue_CheckExact(o));
     o->agw_val = Py_NewRef(val);
-    _PyObject_GC_TRACK((PyObject*)o);
+    _PyObject_GC_TrackNew((PyObject*)o);
     return (PyObject*)o;
 }
 

@@ -972,9 +972,7 @@ static Py_NO_INLINE PyObject*
 new_dict_slow(PyDictKeysObject *keys, PyDictValues *values,
               Py_ssize_t used, int free_values_on_failure)
 {
-    Py_ssize_t idx = _Py_SizeClassOf(sizeof(PyGC_Head) + sizeof(PyDictObject));
-    PyObject *op = _PyObject_GC_NewSized(&PyDict_Type, sizeof(PyDictObject),
-                                         _Py_SIZE_CLASS_FLAGS(idx));
+    PyObject *op = _PyObject_GC_NewSized(&PyDict_Type, sizeof(PyDictObject));
     return new_dict_impl((PyDictObject *)op, keys, values, used,
                          free_values_on_failure, 0, 1);
 }

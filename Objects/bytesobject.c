@@ -137,7 +137,6 @@ bytes_alloc(Py_ssize_t size)
     }
 
     _PyObject_InitVar(_PyVarObject_CAST(op), &PyBytes_Type, size);
-    _PyObject_SetSizeClass((PyObject *)op, alloc);
     set_ob_shash_unsafe(op, -1);
     op->ob_sval[size] = '\0';
     return (PyObject *) op;
@@ -3279,7 +3278,7 @@ bytes_dealloc(PyObject *op)
     _PyBytes_CheckOverflow(op, op, "bytes");
 #endif
     if (PyBytes_CheckExact(op)) {
-        _PyObject_FreeObject(op);
+        _PyObject_FreeSized(op);
     }
     else {
         Py_TYPE(self)->tp_free((PyObject *)self);
@@ -3464,9 +3463,6 @@ bytes_resize_inplace(PyObject **pv, Py_ssize_t newsize)
     *pv = result;
     v = result;
     _Py_NewReferenceNoTotal(v);
-    if (PyBytes_CheckExact(v)) {
-        _PyObject_SetSizeClass(v, alloc);
-    }
     PyBytesObject *sv = (PyBytesObject *)v;
     Py_SET_SIZE(sv, newsize);
     sv->ob_sval[newsize] = '\0';

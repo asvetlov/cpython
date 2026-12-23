@@ -2570,8 +2570,9 @@ _PyType_AllocNoTrack(PyTypeObject *type, Py_ssize_t nitems)
     }
 
     int sized = _PyType_FreesSized(type);
-    char *alloc = sized ? _PyObject_MallocSized(type, size + presize)
-                        : _PyObject_MallocWithType(type, size + presize);
+    const size_t alloc_size = _PyObject_AllocSize(type, size + presize);
+    char *alloc = sized ? _PyObject_MallocSized(type, alloc_size)
+                        : _PyObject_MallocWithType(type, alloc_size);
     if (alloc == NULL) {
         return PyErr_NoMemory();
     }
@@ -2592,9 +2593,6 @@ _PyType_AllocNoTrack(PyTypeObject *type, Py_ssize_t nitems)
     }
     else {
         _PyObject_InitVar((PyVarObject *)obj, type, nitems);
-    }
-    if (sized) {
-        _PyObject_SetSizeClass(obj, size + presize);
     }
     if (type->tp_flags & Py_TPFLAGS_INLINE_VALUES) {
         _PyObject_InitInlineValues(obj, type);
@@ -7735,13 +7733,26 @@ raise_layout_differs(const char *attr, PyTypeObject *newto,
                     oldto->tp_name);
 }
 
+// Both free any non-GC block
+static int
+same_tp_free(freefunc a, freefunc b)
+{
+    if (a == _PyObject_FreeNonGC) {
+        a = PyObject_Free;
+    }
+    if (b == _PyObject_FreeNonGC) {
+        b = PyObject_Free;
+    }
+    return a == b;
+}
+
 static int
 compatible_for_assignment(PyTypeObject *origto, PyTypeObject *newto,
                           const char *attr, int setclass)
 {
     PyTypeObject *oldto = setclass ? origto : origto->tp_base;
 
-    if (setclass && newto->tp_free != oldto->tp_free) {
+    if (setclass && !same_tp_free(newto->tp_free, oldto->tp_free)) {
         PyErr_Format(PyExc_TypeError,
                      "%s assignment: "
                      "'%s' deallocator differs from '%s'",

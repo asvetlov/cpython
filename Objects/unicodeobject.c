@@ -1117,9 +1117,6 @@ _PyUnicode_ResizeCompact(PyObject *unicode, Py_ssize_t length)
     }
     unicode = new_unicode;
     _Py_NewReferenceNoTotal(unicode);
-    if (PyUnicode_CheckExact(unicode)) {
-        _PyObject_SetSizeClass(unicode, new_size);
-    }
 
     _PyUnicode_LENGTH(unicode) = length;
 #ifdef Py_DEBUG
@@ -1332,7 +1329,6 @@ PyUnicode_New(Py_ssize_t size, Py_UCS4 maxchar)
         return PyErr_NoMemory();
     }
     _PyObject_Init(obj, &PyUnicode_Type);
-    _PyObject_SetSizeClass(obj, alloc_size);
 
     unicode = (PyCompactUnicodeObject *)obj;
     if (is_ascii)
@@ -1721,7 +1717,7 @@ unicode_dealloc(PyObject *unicode)
     }
 
     if (PyUnicode_CheckExact(unicode)) {
-        _PyObject_FreeObject(unicode);
+        _PyObject_FreeSized(unicode);
     }
     else {
         Py_TYPE(unicode)->tp_free(unicode);

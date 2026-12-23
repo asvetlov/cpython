@@ -228,7 +228,7 @@ void
 _PyFloat_ExactDealloc(PyObject *obj)
 {
     assert(PyFloat_CheckExact(obj));
-    _Py_FREELIST_DEL_NOCHECK(PyFloatObject, floats, obj);
+    _Py_FREELIST_DEL(PyFloatObject, floats, obj);
 }
 
 static void

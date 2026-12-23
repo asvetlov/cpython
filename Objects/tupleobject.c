@@ -1319,7 +1319,9 @@ maybe_freelist_push(PyTupleObject *op)
     Py_ssize_t index = Py_SIZE(op) - 1;
     if (index < PyTuple_MAXSAVESIZE) {
 #ifdef _Py_SIZED_FREELISTS
-        return _PyObject_GC_PushFixed((PyObject *)op, TUPLE_BYTES(Py_SIZE(op)));
+        // Frees op even if its class is full
+        _PyObject_GC_FreeFixed((PyObject *)op, TUPLE_BYTES(Py_SIZE(op)));
+        return 1;
 #else
         return _Py_FREELIST_PUSH(tuples[index], op, Py_tuple_MAXFREELIST);
 #endif

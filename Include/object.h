@@ -586,7 +586,6 @@ given type object has a specified feature.
 #    define _Py_TYPE_REVEALED_FLAG (1 << 3)
 #  endif
 #endif
-#define _Py_SIZE_CLASS_MASK (0x3f << 4) /* allocation size class */
 
 #define Py_CONSTANT_NONE 0
 #define Py_CONSTANT_FALSE 1

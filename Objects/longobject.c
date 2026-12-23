@@ -192,7 +192,6 @@ long_alloc(Py_ssize_t size)
             return NULL;
         }
         _PyObject_Init((PyObject*)result, &PyLong_Type);
-        _PyObject_SetSizeClass((PyObject*)result, alloc_size);
         _PyLong_InitTag(result);
     }
     _PyLong_SetSignAndDigitCount(result, size != 0, size);
@@ -3639,10 +3638,10 @@ _PyLong_ExactDealloc(PyObject *self)
         return;
     }
     if (_PyLong_IsCompact((PyLongObject *)self)) {
-        _Py_FREELIST_DEL_NOCHECK(PyLongObject, ints, self);
+        _Py_FREELIST_DEL(PyLongObject, ints, self);
         return;
     }
-    _PyObject_FreeObject(self);
+    _PyObject_FreeSized(self);
 }
 
 static void
@@ -3660,10 +3659,10 @@ long_dealloc(PyObject *self)
     }
     if (PyLong_CheckExact(self)) {
         if (_PyLong_IsCompact((PyLongObject *)self)) {
-            _Py_FREELIST_DEL_NOCHECK(PyLongObject, ints, self);
+            _Py_FREELIST_DEL(PyLongObject, ints, self);
         }
         else {
-            _PyObject_FreeObject(self);
+            _PyObject_FreeSized(self);
         }
         return;
     }

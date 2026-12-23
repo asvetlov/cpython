@@ -33,10 +33,8 @@ struct _pymem_allocators {
     int is_debug_enabled;
     int use_hugepages;
     PyObjectArenaAllocator obj_arena;
-    // Set if the object allocator was replaced since startup (tracemalloc, ...)
-    int obj_hooked;
-    int obj_startup_saved;
-    PyMemAllocatorEx obj_startup;
+    // Set unless the object allocator is pymalloc without hooks
+    int obj_not_pymalloc;
 };
 
 struct pyhash_runtime_state {

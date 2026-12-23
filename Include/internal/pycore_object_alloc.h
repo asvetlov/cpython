@@ -1,7 +1,6 @@
 #ifndef Py_INTERNAL_OBJECT_ALLOC_H
 #define Py_INTERNAL_OBJECT_ALLOC_H
 
-#include "pycore_bitutils.h"    // _Py_bit_length()
 #include "pycore_freelist.h"    // _Py_freelists_GET()
 #include "pycore_object.h"      // _PyType_HasFeature()
 #include "pycore_pystate.h"     // _PyThreadState_GET()
@@ -68,64 +67,30 @@ _PyObject_ReallocWithType(PyTypeObject *tp, void *ptr, size_t size)
     return mem;
 }
 
-// ob_flags & _Py_SIZE_CLASS_MASK is the size class index + 1, or 0 if unknown
-#define _Py_SIZE_CLASS_SHIFT 4
-static_assert(Py_SIZED_FREELIST_CLASSES
-              <= (_Py_SIZE_CLASS_MASK >> _Py_SIZE_CLASS_SHIFT),
-              "size class must fit in ob_flags");
-static_assert(Py_SIZED_FREELIST_MAXSIZE
-              == (Py_SIZED_FREELIST_LINEAR_MAX << Py_SIZED_FREELIST_DOUBLINGS),
-              "Py_SIZED_FREELIST_MAXSIZE must be a power of two");
-
 // Size class index, or -1 if none
 static inline Py_ssize_t
 _Py_SizeClass(size_t size)
 {
     // Sizes below the smallest class wrap around and fail the check
     size_t off = size - (Py_SIZED_FREELIST_MINSIZE - Py_SIZED_FREELIST_ALIGN + 1);
-    if (off < Py_SIZED_FREELIST_LINEAR_CLASSES * Py_SIZED_FREELIST_ALIGN) {
+    if (off < Py_SIZED_FREELIST_CLASSES * Py_SIZED_FREELIST_ALIGN) {
         return (Py_ssize_t)(off / Py_SIZED_FREELIST_ALIGN);
     }
-#if Py_SIZED_FREELIST_MAXSIZE > Py_SIZED_FREELIST_LINEAR_MAX
-    if (size - (Py_SIZED_FREELIST_LINEAR_MAX + 1)
-        < Py_SIZED_FREELIST_MAXSIZE - Py_SIZED_FREELIST_LINEAR_MAX)
-    {
-        int log2 = _Py_bit_length((unsigned long)(size - 1)) - 1;
-        size_t step = ((size - 1) >> (log2 - Py_SIZED_FREELIST_LOG2_STEPS))
-                      & (Py_SIZED_FREELIST_STEPS - 1);
-        return (Py_ssize_t)(Py_SIZED_FREELIST_LINEAR_CLASSES
-            + (log2 - 9) * Py_SIZED_FREELIST_STEPS + step);
-    }
-#endif
     return -1;
 }
-static_assert(Py_SIZED_FREELIST_LINEAR_MAX == 1 << 9, "see log2 - 9 above");
 
 // _Py_SizeClass() without the range check, for sizes known to have a class
 static inline Py_ssize_t
 _Py_SizeClassOf(size_t size)
 {
     assert(_Py_SizeClass(size) >= 0);
-#if Py_SIZED_FREELIST_MAXSIZE > Py_SIZED_FREELIST_LINEAR_MAX
-    if (size > Py_SIZED_FREELIST_LINEAR_MAX) {
-        return _Py_SizeClass(size);
-    }
-#endif
     return (Py_ssize_t)((size - (Py_SIZED_FREELIST_MINSIZE
                                  - Py_SIZED_FREELIST_ALIGN + 1))
                         / Py_SIZED_FREELIST_ALIGN);
 }
 
-// The shift is masked to be a valid constant expression for any idx
 #define _Py_SIZE_CLASS_BYTES(idx) \
-    ((size_t)(idx) < Py_SIZED_FREELIST_LINEAR_CLASSES \
-     ? Py_SIZED_FREELIST_MINSIZE + (size_t)(idx) * Py_SIZED_FREELIST_ALIGN \
-     : ((size_t)Py_SIZED_FREELIST_LINEAR_MAX / Py_SIZED_FREELIST_STEPS \
-        << ((((size_t)(idx) - Py_SIZED_FREELIST_LINEAR_CLASSES) \
-             >> Py_SIZED_FREELIST_LOG2_STEPS) & 15)) \
-       * (Py_SIZED_FREELIST_STEPS + 1 \
-          + (((size_t)(idx) - Py_SIZED_FREELIST_LINEAR_CLASSES) \
-             & (Py_SIZED_FREELIST_STEPS - 1))))
+    (Py_SIZED_FREELIST_MINSIZE + (size_t)(idx) * Py_SIZED_FREELIST_ALIGN)
 
 // Word of a freed object block that holds the freelist link. Debug builds keep
 // the zero refcount in the first one, so that a stray Py_DECREF() still fails.
@@ -178,112 +143,108 @@ static inline void
 _Py_SizedCopy(void *dst, const void *src, size_t n)
 {
     assert(n % 8 == 0);
-    if (n > Py_SIZED_FREELIST_LINEAR_MAX) {
-        memcpy(dst, src, n);
-        return;
-    }
     for (size_t i = 0; i < n; i += 8) {
         memcpy((char *)dst + i, (const char *)src + i, 8);
     }
 }
 
+#ifdef _Py_SIZED_FREELISTS
+// Adds gc_pending to the generation 0 count
+extern void _PyObject_SizedSyncGC(struct _Py_sized_freelist *sfl);
+
+// For the miss paths of a class size. Not in _PyObject_SizedPop(), so that
+// the inlined allocation paths stay small.
+static inline void
+_PyObject_SizedSyncGCForSize(size_t size)
+{
+    Py_ssize_t idx = _Py_SizeClassOf(size);
+    struct _Py_sized_freelist *sfl = &_Py_freelists_GET()->sized[idx];
+    if (sfl->gc_pending != 0) {
+        _PyObject_SizedSyncGC(sfl);
+    }
+}
+#endif
+
 // Freelist miss paths, in obmalloc.c. Extension modules can't see them.
-#if defined(_Py_SIZED_FREELISTS) && defined(WITH_PYMALLOC) \
+#if defined(_Py_SIZED_FREELISTS) && !defined(Py_BUILD_CORE_MODULE)
+// Finds the size class of a block in its pymalloc pool, so that nothing in the
+// object records it. Call only while the allocator is pymalloc.
+extern void _PyObject_FreePooled(void *mem);
+extern void *_PyObject_ReallocPooled(void *mem, size_t size);
+#endif
+#if defined(_Py_SIZED_FREELISTS) \
     && !defined(Py_BUILD_CORE_MODULE) && !defined(Py_STATS)
 extern void *_PyObject_MallocMiss(size_t size);
 extern void _PyObject_FreeMiss(void *mem);
+#elif defined(_Py_SIZED_FREELISTS) && !defined(Py_BUILD_CORE_MODULE)
+static inline void *
+_PyObject_MallocMiss(size_t size)
+{
+    _PyObject_SizedSyncGCForSize(size);
+    return PyObject_Malloc(size);
+}
+#  define _PyObject_FreeMiss PyObject_Free
 #else
 #  define _PyObject_MallocMiss PyObject_Malloc
 #  define _PyObject_FreeMiss PyObject_Free
 #endif
 
-// While the allocator is hooked, allocates the exact size and the block gets
-// no size class.
+// Size to request for an object of type tp. The fixed paths below may free one
+// of a static type to a size class freelist, so its block must be a whole size
+// class. pymalloc sees to that itself. Other types keep the exact size, which
+// tracemalloc reports.
+static inline size_t
+_PyObject_AllocSize(PyTypeObject *tp, size_t size)
+{
+#ifdef _Py_SIZED_FREELISTS
+    if (_PyRuntime.allocators.obj_not_pymalloc
+        && size <= Py_SIZED_FREELIST_MAXSIZE
+        && !_PyType_HasFeature(tp, Py_TPFLAGS_HEAPTYPE))
+    {
+        return _Py_SIZE_ROUND_UP(size, Py_SIZED_FREELIST_ALIGN);
+    }
+#endif
+    return size;
+}
+
 static inline void *
 _PyObject_MallocSized(PyTypeObject *tp, size_t size)
 {
 #ifdef _Py_SIZED_FREELISTS
     Py_ssize_t idx = _Py_SizeClass(size);
-    if (idx >= 0 && !_PyRuntime.allocators.obj_hooked) {
+    if (idx >= 0 && !_PyRuntime.allocators.obj_not_pymalloc) {
         void *mem = _PyObject_SizedPop(&_Py_freelists_GET()->sized[idx]);
         if (mem != NULL) {
             return mem;
         }
-        return _PyObject_MallocMiss(_Py_SIZE_CLASS_BYTES(idx));
+        return _PyObject_MallocMiss(size);
     }
 #endif
     return _PyObject_MallocWithType(tp, size);
 }
 
-// size includes the pre-header. Call after _PyObject_Init(), which clears
-// ob_flags.
+// mem is the whole block, with the pre-header of a GC object
 static inline void
-_PyObject_SetSizeClass(PyObject *op, size_t size)
+_PyObject_FreeSized(void *mem)
 {
-#ifdef _Py_SIZED_FREELISTS
-    assert((op->ob_flags & _Py_SIZE_CLASS_MASK) == 0);
-    Py_ssize_t idx = _Py_SizeClass(size);
-    if (idx >= 0 && !_PyRuntime.allocators.obj_hooked) {
-        op->ob_flags |= (uint16_t)((idx + 1) << _Py_SIZE_CLASS_SHIFT);
+#if defined(_Py_SIZED_FREELISTS) && !defined(Py_BUILD_CORE_MODULE)
+    if (!_PyRuntime.allocators.obj_not_pymalloc) {
+        _PyObject_FreePooled(mem);
+        return;
     }
 #endif
+    PyObject_Free(mem);
 }
 
-static inline void
-_PyObject_ClearSizeClass(PyObject *op)
-{
-#ifdef _Py_SIZED_FREELISTS
-    op->ob_flags &= (uint16_t)~_Py_SIZE_CLASS_MASK;
-#endif
-}
-
-// mem is the block of op, with its pre-header
-static inline void
-_PyObject_FreeSized(PyObject *op, void *mem)
-{
-#ifdef _Py_SIZED_FREELISTS
-    size_t cls = (op->ob_flags & _Py_SIZE_CLASS_MASK) >> _Py_SIZE_CLASS_SHIFT;
-    if (cls != 0 && !_PyRuntime.allocators.obj_hooked) {
-        assert(cls <= Py_SIZED_FREELIST_CLASSES);
-        if (_PyObject_SizedPush(&_Py_freelists_GET()->sized[cls - 1], mem)) {
-            return;
-        }
-    }
-#endif
-    _PyObject_FreeMiss(mem);
-}
-
-// For objects without a pre-header (not GC, no managed dict)
-static inline void
-_PyObject_FreeObject(void *op)
-{
-    _PyObject_FreeSized((PyObject *)op, op);
-}
-
-// For objects without a pre-header. Call _PyObject_SetSizeClass() on the result.
 static inline void *
-_PyObject_ReallocSized(PyObject *op, size_t size)
+_PyObject_ReallocSized(void *mem, size_t size)
 {
-#ifdef _Py_SIZED_FREELISTS
-    Py_ssize_t idx = _Py_SizeClass(size);
-    if (idx >= 0 && !_PyRuntime.allocators.obj_hooked) {
-        size = _Py_SIZE_CLASS_BYTES(idx);
-        size_t cls = (op->ob_flags & _Py_SIZE_CLASS_MASK) >> _Py_SIZE_CLASS_SHIFT;
-        if (cls != 0) {
-            size_t old_size = _Py_SIZE_CLASS_BYTES(cls - 1);
-            if (size == old_size) {
-                return op;
-            }
-            void *mem = _PyObject_MallocSized(Py_TYPE(op), size);
-            if (mem != NULL) {
-                _Py_SizedCopy(mem, op, Py_MIN(old_size, size));
-                _PyObject_FreeSized(op, op);
-            }
-            return mem;
-        }
+#if defined(_Py_SIZED_FREELISTS) && !defined(Py_BUILD_CORE_MODULE)
+    if (_Py_SizeClass(size) >= 0 && !_PyRuntime.allocators.obj_not_pymalloc) {
+        return _PyObject_ReallocPooled(mem, size);
     }
 #endif
-    return PyObject_Realloc(op, size);
+    return PyObject_Realloc(mem, size);
 }
 
 // For static types with a per-type freelist NAME. GC types must have no
@@ -295,47 +256,40 @@ _PyObject_ReallocSized(PyObject *op, size_t size)
     _Py_CAST(TYPE *, _PyFreeList_GC_NewObject(&_Py_freelists_GET()->NAME, \
                                               (tp), sizeof(TYPE)))
 #ifdef _Py_SIZED_FREELISTS
+// Like _Py_FREELIST_GC_NEW(), but the GC head may be uninitialized: call
+// _PyObject_GC_TrackNew() before anything that can run the GC
+#define _Py_FREELIST_GC_NEW_RAW(TYPE, NAME, tp) \
+    _Py_CAST(TYPE *, _PyObject_GC_NewFixedRaw((tp), sizeof(TYPE)))
 #define _Py_FREELIST_DEL(TYPE, NAME, op) \
     _PyObject_FreeFixed(_PyObject_CAST(op), sizeof(TYPE))
-#define _Py_FREELIST_DEL_NOCHECK(TYPE, NAME, op) \
-    _PyObject_FreeFixedNoCheck(_PyObject_CAST(op), sizeof(TYPE))
 #define _Py_FREELIST_GC_DEL(TYPE, NAME, op) \
     _PyObject_GC_FreeFixed(_PyObject_CAST(op), sizeof(TYPE))
 #else
+#define _Py_FREELIST_GC_NEW_RAW _Py_FREELIST_GC_NEW
+#define _PyObject_GC_TrackNew _PyObject_GC_TRACK
 #define _Py_FREELIST_DEL(TYPE, NAME, op) \
     _Py_FREELIST_FREE(NAME, op, PyObject_Free)
-#define _Py_FREELIST_DEL_NOCHECK _Py_FREELIST_DEL
 #define _Py_FREELIST_GC_DEL(TYPE, NAME, op) \
     _Py_FREELIST_FREE(NAME, op, PyObject_GC_Del)
 #endif
 
 #ifdef _Py_SIZED_FREELISTS
 // Fast path for a compile-time constant size, which includes the pre-header.
-// Like the per-type freelists, it reuses blocks while the allocator is hooked.
+// Like the per-type freelists, it keeps blocks of any allocator. All of them are
+// whole size classes, so frees don't check the size.
 
-#define _Py_SIZE_CLASS_FLAGS(idx) \
-    ((uint16_t)(((idx) + 1) << _Py_SIZE_CLASS_SHIFT))
+// Miss paths, called with the freelist known to be empty. In the GC variant,
+// size excludes the GC head and the result is not tracked.
+extern PyObject *_PyObject_NewSized(PyTypeObject *tp, size_t size);
+extern PyObject *_PyObject_GC_NewSized(PyTypeObject *tp, size_t size);
 
-extern void _Py_NewReferenceWithFlags(PyObject *op, uint16_t flags);
-
-// Miss paths, called with the freelist known to be empty. flags is
-// _Py_SIZE_CLASS_FLAGS() of the whole block. In the GC variant, size excludes
-// the GC head and the result is not tracked.
-extern PyObject *_PyObject_NewSized(PyTypeObject *tp, size_t size,
-                                    uint16_t flags);
-extern PyObject *_PyObject_GC_NewSized(PyTypeObject *tp, size_t size,
-                                       uint16_t flags);
-
-// Allocates a block for the miss paths. It has the full class size even while
-// the allocator is hooked, so that frees can skip the class check.
+// Allocates a block for the miss paths
 static inline void *
-_PyObject_MallocFixedMiss(size_t size, uint16_t *flags)
+_PyObject_MallocFixedMiss(PyTypeObject *tp, size_t size)
 {
-    assert(size <= Py_SIZED_FREELIST_LINEAR_MAX);
-    assert(*flags == ((_Py_SizeClassOf(size) + 1) << _Py_SIZE_CLASS_SHIFT));
-    size = _Py_SIZE_ROUND_UP(size, Py_SIZED_FREELIST_ALIGN);
-    if (_PyRuntime.allocators.obj_hooked) {
-        return PyObject_Malloc(size);
+    if (_PyRuntime.allocators.obj_not_pymalloc) {
+        _PyObject_SizedSyncGCForSize(size);
+        return PyObject_Malloc(_PyObject_AllocSize(tp, size));
     }
     return _PyObject_MallocMiss(size);
 }
@@ -355,53 +309,22 @@ _PyObject_PopFixed(PyTypeObject *tp, size_t presize, size_t size)
         Py_UNREACHABLE();  // see _PyObject_SizedPop()
     }
     Py_SET_TYPE(op, tp);
-    _Py_NewReferenceWithFlags(op, _Py_SIZE_CLASS_FLAGS(idx));
+    _Py_NewReference(op);
     return op;
 }
 
-// False if op was allocated while hooked
 static inline Py_ALWAYS_INLINE int
-_PyObject_HasFixedClass(PyObject *op, size_t size)
-{
-    Py_ssize_t idx = _Py_SizeClassOf(size);
-    return (op->ob_flags & _Py_SIZE_CLASS_MASK) == _Py_SIZE_CLASS_FLAGS(idx);
-}
-
-static inline Py_ALWAYS_INLINE int
-_PyObject_PushFixedClass(PyObject *op, size_t presize, size_t size)
+_PyObject_PushFixed(PyObject *op, size_t presize, size_t size)
 {
     Py_ssize_t idx = _Py_SizeClassOf(size);
     return _PyObject_SizedPush(&_Py_freelists_GET()->sized[idx],
                                (char *)op - presize);
 }
 
-static inline Py_ALWAYS_INLINE int
-_PyObject_PushFixed(PyObject *op, size_t presize, size_t size)
-{
-    return (_PyObject_HasFixedClass(op, size)
-            && _PyObject_PushFixedClass(op, presize, size));
-}
-
 static inline Py_ALWAYS_INLINE void
 _PyObject_FreeFixed(PyObject *op, size_t size)
 {
-    if (!_PyObject_HasFixedClass(op, size)) {
-        _PyObject_FreeObject(op);
-    }
-    else if (!_PyObject_PushFixedClass(op, 0, size)) {
-        PyObject_Free(op);
-    }
-}
-
-// For a type whose every block is at least its class size: blocks from
-// _PyFreeList_NewObject() and, for int, larger ones that shrank to one digit.
-static inline Py_ALWAYS_INLINE void
-_PyObject_FreeFixedNoCheck(PyObject *op, size_t size)
-{
-    assert((op->ob_flags & _Py_SIZE_CLASS_MASK) == 0
-           || (op->ob_flags & _Py_SIZE_CLASS_MASK)
-              >= _Py_SIZE_CLASS_FLAGS(_Py_SizeClassOf(size)));
-    if (!_PyObject_PushFixedClass(op, 0, size)) {
+    if (!_PyObject_PushFixed(op, 0, size)) {
         PyObject_Free(op);
     }
 }
@@ -413,8 +336,13 @@ static inline Py_ALWAYS_INLINE PyObject *
 _PyObject_GC_PopFixedRaw(PyTypeObject *tp, size_t size)
 {
     assert(_PyType_PreHeaderSize(tp) == sizeof(PyGC_Head));
-    return _PyObject_PopFixed(tp, sizeof(PyGC_Head),
-                              sizeof(PyGC_Head) + size);
+    PyObject *op = _PyObject_PopFixed(tp, sizeof(PyGC_Head),
+                                      sizeof(PyGC_Head) + size);
+    if (op != NULL) {
+        Py_ssize_t idx = _Py_SizeClassOf(sizeof(PyGC_Head) + size);
+        _Py_freelists_GET()->sized[idx].gc_pending++;
+    }
+    return op;
 }
 
 // _PyObject_GC_TRACK() for an object with an uninitialized GC head
@@ -453,23 +381,37 @@ _PyObject_GC_NewFixed(PyTypeObject *tp, size_t size)
     if (op != NULL) {
         return op;
     }
-    Py_ssize_t idx = _Py_SizeClassOf(sizeof(PyGC_Head) + size);
-    return _PyObject_GC_NewSized(tp, size, _Py_SIZE_CLASS_FLAGS(idx));
+    return _PyObject_GC_NewSized(tp, size);
 }
 
-static inline Py_ALWAYS_INLINE int
-_PyObject_GC_PushFixed(PyObject *op, size_t size)
+// Leaves the GC head uninitialized on a hit: call _PyObject_GC_TrackNew() next
+static inline Py_ALWAYS_INLINE PyObject *
+_PyObject_GC_NewFixedRaw(PyTypeObject *tp, size_t size)
 {
-    assert(!_PyObject_GC_IS_TRACKED(op));
-    return _PyObject_PushFixed(op, sizeof(PyGC_Head),
-                               sizeof(PyGC_Head) + size);
+    assert(tp->tp_basicsize == (Py_ssize_t)size);
+    PyObject *op = _PyObject_GC_PopFixedRaw(tp, size);
+    if (op != NULL) {
+        return op;
+    }
+    return _PyObject_GC_NewSized(tp, size);
 }
+
+// PyObject_GC_Del() for a block whose size class was found full, so that the
+// overflow is counted once
+extern void _PyObject_GC_DelOverflow(void *op);
 
 static inline Py_ALWAYS_INLINE void
 _PyObject_GC_FreeFixed(PyObject *op, size_t size)
 {
-    if (!_PyObject_GC_PushFixed(op, size)) {
-        PyObject_GC_Del(op);
+    assert(!_PyObject_GC_IS_TRACKED(op));
+    if (!_PyObject_PushFixed(op, sizeof(PyGC_Head),
+                             sizeof(PyGC_Head) + size))
+    {
+        _PyObject_GC_DelOverflow(op);
+    }
+    else {
+        Py_ssize_t idx = _Py_SizeClassOf(sizeof(PyGC_Head) + size);
+        _Py_freelists_GET()->sized[idx].gc_pending--;
     }
 }
 #endif  // _Py_SIZED_FREELISTS
@@ -484,8 +426,7 @@ _PyFreeList_NewObject(struct _Py_freelist *fl, PyTypeObject *tp, size_t size)
     if (op != NULL) {
         return op;
     }
-    return _PyObject_NewSized(tp, size,
-                              _Py_SIZE_CLASS_FLAGS(_Py_SizeClassOf(size)));
+    return _PyObject_NewSized(tp, size);
 #else
     PyObject *op = _PyFreeList_Pop(fl);
     if (op != NULL) {
@@ -524,7 +465,8 @@ extern void _PyObject_FreeNonGC(void *op);
 static inline int
 _PyType_FreesSized(PyTypeObject *tp)
 {
-    return tp->tp_free == PyObject_GC_Del || tp->tp_free == _PyObject_FreeNonGC;
+    return (tp->tp_free == PyObject_GC_Del
+            || tp->tp_free == _PyObject_FreeNonGC);
 }
 
 #ifdef __cplusplus

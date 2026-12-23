@@ -6,7 +6,7 @@
 #include "pycore_freelist.h"
 #include "pycore_long.h"          // _PyLong_GetZero()
 #include "pycore_modsupport.h"    // _PyArg_NoKwnames()
-#include "pycore_object_alloc.h"  // _PyObject_FreeObject()
+#include "pycore_object_alloc.h"  // _Py_FREELIST_NEW()
 #include "pycore_range.h"
 #include "pycore_tuple.h"         // _PyTuple_ITEMS()
 
