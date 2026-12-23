@@ -248,14 +248,13 @@ _PyObject_ReallocSized(void *mem, size_t size)
 }
 
 // For static types with a per-type freelist NAME. GC types must have no
-// pre-header but the GC head.
-#define _Py_FREELIST_NEW(TYPE, NAME, tp) \
-    _Py_CAST(TYPE *, _PyFreeList_NewObject(&_Py_freelists_GET()->NAME, \
-                                           (tp), sizeof(TYPE)))
-#define _Py_FREELIST_GC_NEW(TYPE, NAME, tp) \
-    _Py_CAST(TYPE *, _PyFreeList_GC_NewObject(&_Py_freelists_GET()->NAME, \
-                                              (tp), sizeof(TYPE)))
+// pre-header but the GC head. The result of the GC variants is not tracked.
 #ifdef _Py_SIZED_FREELISTS
+// The size class freelists replace NAME, which doesn't exist
+#define _Py_FREELIST_NEW(TYPE, NAME, tp) \
+    _Py_CAST(TYPE *, _PyObject_NewFixed((tp), sizeof(TYPE)))
+#define _Py_FREELIST_GC_NEW(TYPE, NAME, tp) \
+    _Py_CAST(TYPE *, _PyObject_GC_NewFixed((tp), sizeof(TYPE)))
 // Like _Py_FREELIST_GC_NEW(), but the GC head may be uninitialized: call
 // _PyObject_GC_TrackNew() before anything that can run the GC
 #define _Py_FREELIST_GC_NEW_RAW(TYPE, NAME, tp) \
@@ -265,6 +264,12 @@ _PyObject_ReallocSized(void *mem, size_t size)
 #define _Py_FREELIST_GC_DEL(TYPE, NAME, op) \
     _PyObject_GC_FreeFixed(_PyObject_CAST(op), sizeof(TYPE))
 #else
+#define _Py_FREELIST_NEW(TYPE, NAME, tp) \
+    _Py_CAST(TYPE *, _PyFreeList_NewObject(&_Py_freelists_GET()->NAME, \
+                                           (tp), sizeof(TYPE)))
+#define _Py_FREELIST_GC_NEW(TYPE, NAME, tp) \
+    _Py_CAST(TYPE *, _PyFreeList_GC_NewObject(&_Py_freelists_GET()->NAME, \
+                                              (tp), sizeof(TYPE)))
 #define _Py_FREELIST_GC_NEW_RAW _Py_FREELIST_GC_NEW
 #define _PyObject_GC_TrackNew _PyObject_GC_TRACK
 #define _Py_FREELIST_DEL(TYPE, NAME, op) \
@@ -319,6 +324,16 @@ _PyObject_PushFixed(PyObject *op, size_t presize, size_t size)
     Py_ssize_t idx = _Py_SizeClassOf(size);
     return _PyObject_SizedPush(&_Py_freelists_GET()->sized[idx],
                                (char *)op - presize);
+}
+
+static inline Py_ALWAYS_INLINE PyObject *
+_PyObject_NewFixed(PyTypeObject *tp, size_t size)
+{
+    PyObject *op = _PyObject_PopFixed(tp, 0, size);
+    if (op != NULL) {
+        return op;
+    }
+    return _PyObject_NewSized(tp, size);
 }
 
 static inline Py_ALWAYS_INLINE void
@@ -377,6 +392,7 @@ _PyObject_GC_PopFixed(PyTypeObject *tp, size_t size)
 static inline Py_ALWAYS_INLINE PyObject *
 _PyObject_GC_NewFixed(PyTypeObject *tp, size_t size)
 {
+    assert(tp->tp_itemsize != 0 || tp->tp_basicsize == (Py_ssize_t)size);
     PyObject *op = _PyObject_GC_PopFixed(tp, size);
     if (op != NULL) {
         return op;
@@ -414,20 +430,10 @@ _PyObject_GC_FreeFixed(PyObject *op, size_t size)
         _Py_freelists_GET()->sized[idx].gc_pending--;
     }
 }
-#endif  // _Py_SIZED_FREELISTS
-
-// The size class freelists replace fl if enabled
+#else
 static inline Py_ALWAYS_INLINE PyObject *
 _PyFreeList_NewObject(struct _Py_freelist *fl, PyTypeObject *tp, size_t size)
 {
-#ifdef _Py_SIZED_FREELISTS
-    (void)fl;
-    PyObject *op = _PyObject_PopFixed(tp, 0, size);
-    if (op != NULL) {
-        return op;
-    }
-    return _PyObject_NewSized(tp, size);
-#else
     PyObject *op = _PyFreeList_Pop(fl);
     if (op != NULL) {
         return op;
@@ -438,7 +444,6 @@ _PyFreeList_NewObject(struct _Py_freelist *fl, PyTypeObject *tp, size_t size)
     }
     _PyObject_Init(op, tp);
     return op;
-#endif
 }
 
 // The result is not tracked
@@ -447,17 +452,13 @@ _PyFreeList_GC_NewObject(struct _Py_freelist *fl, PyTypeObject *tp,
                          size_t size)
 {
     assert(tp->tp_basicsize == (Py_ssize_t)size);
-#ifdef _Py_SIZED_FREELISTS
-    (void)fl;
-    return _PyObject_GC_NewFixed(tp, size);
-#else
     PyObject *op = _PyFreeList_Pop(fl);
     if (op != NULL) {
         return op;
     }
     return _PyObject_GC_New(tp);
-#endif
 }
+#endif  // _Py_SIZED_FREELISTS
 
 // Default tp_free of non-GC objects
 extern void _PyObject_FreeNonGC(void *op);

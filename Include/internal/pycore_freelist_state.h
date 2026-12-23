@@ -79,6 +79,14 @@ struct _Py_sized_freelist {
 };
 
 struct _Py_freelists {
+    struct _Py_freelist dictkeys;
+    struct _Py_freelist object_stack_chunks;
+    struct _Py_freelist unicode_writers;
+    struct _Py_freelist bytes_writers;
+#ifdef _Py_SIZED_FREELISTS
+    // For objects of any type, by the size of their block
+    struct _Py_sized_freelist sized[Py_SIZED_FREELIST_CLASSES];
+#else
     struct _Py_freelist floats;
     struct _Py_freelist complexes;
     struct _Py_freelist ints;
@@ -87,7 +95,6 @@ struct _Py_freelists {
     struct _Py_freelist list_iters;
     struct _Py_freelist tuple_iters;
     struct _Py_freelist dicts;
-    struct _Py_freelist dictkeys;
     struct _Py_freelist slices;
     struct _Py_freelist ranges;
     struct _Py_freelist range_iters;
@@ -95,14 +102,11 @@ struct _Py_freelists {
     struct _Py_freelist async_gens;
     struct _Py_freelist async_gen_asends;
     struct _Py_freelist futureiters;
-    struct _Py_freelist object_stack_chunks;
-    struct _Py_freelist unicode_writers;
-    struct _Py_freelist bytes_writers;
     struct _Py_freelist pycfunctionobject;
     struct _Py_freelist pycmethodobject;
     struct _Py_freelist pymethodobjects;
     struct _Py_freelist tracebacks;
-    struct _Py_sized_freelist sized[Py_SIZED_FREELIST_CLASSES];
+#endif
 };
 
 #ifdef __cplusplus

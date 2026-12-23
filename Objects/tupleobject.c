@@ -1329,6 +1329,7 @@ maybe_freelist_push(PyTupleObject *op)
     return 0;
 }
 
+#ifndef _Py_SIZED_FREELISTS
 /* Print summary info about the state of the optimized allocator */
 void
 _PyTuple_DebugMallocStats(FILE *out)
@@ -1343,3 +1344,4 @@ _PyTuple_DebugMallocStats(FILE *out)
         _PyDebugAllocatorStats(out, buf, _Py_FREELIST_SIZE(tuples[i]), size);
     }
 }
+#endif

@@ -249,6 +249,7 @@ list_preallocate_exact(PyListObject *self, Py_ssize_t size)
     return 0;
 }
 
+#ifndef _Py_SIZED_FREELISTS
 /* Print summary info about the state of the optimized allocator */
 void
 _PyList_DebugMallocStats(FILE *out)
@@ -258,6 +259,7 @@ _PyList_DebugMallocStats(FILE *out)
                             _Py_FREELIST_SIZE(lists),
                            _PyType_PreHeaderSize(&PyList_Type) + sizeof(PyListObject));
 }
+#endif
 
 // Code shared between list_new_prealloc() and PyList_New().
 // Force inlining to optimize "if (init_and_track)" at build time.

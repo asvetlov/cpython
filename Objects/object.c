@@ -934,6 +934,7 @@ clear_freelist(struct _Py_freelist *freelist, int is_finalization,
     }
 }
 
+#ifndef _Py_SIZED_FREELISTS
 static void
 free_object(void *obj)
 {
@@ -942,8 +943,7 @@ free_object(void *obj)
     tp->tp_free(op);
     Py_DECREF(tp);
 }
-
-#ifdef _Py_SIZED_FREELISTS
+#else
 // Frees one block of a non-empty list
 static void
 free_sized_block(struct _Py_sized_freelist *sfl)
@@ -1087,6 +1087,19 @@ _PyObject_ClearFreeLists(struct _Py_freelists *freelists, int is_finalization)
 {
     // In the free-threaded build, freelists are per-PyThreadState and cleared in PyThreadState_Clear()
     // In the default build, freelists are per-interpreter and cleared in finalize_interp_types()
+    clear_freelist(&freelists->dictkeys, is_finalization, PyMem_Free);
+    if (is_finalization) {
+        // Only clear object stack chunks during finalization. We use object
+        // stacks during GC, so emptying the free-list is counterproductive.
+        clear_freelist(&freelists->object_stack_chunks, 1, PyMem_RawFree);
+    }
+    clear_freelist(&freelists->unicode_writers, is_finalization, PyMem_Free);
+    clear_freelist(&freelists->bytes_writers, is_finalization, PyMem_Free);
+#ifdef _Py_SIZED_FREELISTS
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        clear_sized_freelist(&freelists->sized[i], is_finalization);
+    }
+#else
     clear_freelist(&freelists->floats, is_finalization, free_object);
     clear_freelist(&freelists->complexes, is_finalization, free_object);
     for (Py_ssize_t i = 0; i < PyTuple_MAXSAVESIZE; i++) {
@@ -1096,7 +1109,6 @@ _PyObject_ClearFreeLists(struct _Py_freelists *freelists, int is_finalization)
     clear_freelist(&freelists->list_iters, is_finalization, free_object);
     clear_freelist(&freelists->tuple_iters, is_finalization, free_object);
     clear_freelist(&freelists->dicts, is_finalization, free_object);
-    clear_freelist(&freelists->dictkeys, is_finalization, PyMem_Free);
     clear_freelist(&freelists->slices, is_finalization, free_object);
     clear_freelist(&freelists->ranges, is_finalization, free_object);
     clear_freelist(&freelists->range_iters, is_finalization, free_object);
@@ -1104,22 +1116,11 @@ _PyObject_ClearFreeLists(struct _Py_freelists *freelists, int is_finalization)
     clear_freelist(&freelists->async_gens, is_finalization, free_object);
     clear_freelist(&freelists->async_gen_asends, is_finalization, free_object);
     clear_freelist(&freelists->futureiters, is_finalization, free_object);
-    if (is_finalization) {
-        // Only clear object stack chunks during finalization. We use object
-        // stacks during GC, so emptying the free-list is counterproductive.
-        clear_freelist(&freelists->object_stack_chunks, 1, PyMem_RawFree);
-    }
-    clear_freelist(&freelists->unicode_writers, is_finalization, PyMem_Free);
-    clear_freelist(&freelists->bytes_writers, is_finalization, PyMem_Free);
     clear_freelist(&freelists->ints, is_finalization, free_object);
     clear_freelist(&freelists->pycfunctionobject, is_finalization, PyObject_GC_Del);
     clear_freelist(&freelists->pycmethodobject, is_finalization, PyObject_GC_Del);
     clear_freelist(&freelists->pymethodobjects, is_finalization, free_object);
     clear_freelist(&freelists->tracebacks, is_finalization, PyObject_GC_Del);
-#ifdef _Py_SIZED_FREELISTS
-    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
-        clear_sized_freelist(&freelists->sized[i], is_finalization);
-    }
 #endif
 }
 
@@ -3281,9 +3282,19 @@ void
 _PyObject_DebugTypeStats(FILE *out)
 {
     _PyDict_DebugMallocStats(out);
+#ifdef _Py_SIZED_FREELISTS
+    struct _Py_freelists *freelists = _Py_freelists_GET();
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        struct _Py_sized_freelist *sfl = &freelists->sized[i];
+        int blocks = sfl->room < 0 ? 0 : (int)(sfl->limit - sfl->room);
+        _PyDebugAllocatorStats(out, "free object block", blocks,
+                               _Py_SIZE_CLASS_BYTES(i));
+    }
+#else
     _PyFloat_DebugMallocStats(out);
     _PyList_DebugMallocStats(out);
     _PyTuple_DebugMallocStats(out);
+#endif
 }
 
 /* These methods are used to control infinite recursion in repr, str, print,

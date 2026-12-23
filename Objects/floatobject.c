@@ -1861,6 +1861,7 @@ _PyFloat_FiniType(PyInterpreterState *interp)
     _PyStructSequence_FiniBuiltin(interp, &FloatInfoType);
 }
 
+#ifndef _Py_SIZED_FREELISTS
 /* Print summary info about the state of the optimized allocator */
 void
 _PyFloat_DebugMallocStats(FILE *out)
@@ -1870,6 +1871,7 @@ _PyFloat_DebugMallocStats(FILE *out)
                            _Py_FREELIST_SIZE(floats),
                            sizeof(PyFloatObject));
 }
+#endif
 
 
 /*----------------------------------------------------------------------------
