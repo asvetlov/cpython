@@ -4,6 +4,7 @@ import unittest
 from test import support
 from test.support import import_helper
 from test.support import os_helper
+from test.support import script_helper
 
 resource = import_helper.import_module('resource')
 
@@ -233,6 +234,30 @@ class ResourceTest(unittest.TestCase):
         limits = resource.getrlimit(resource.RLIMIT_AS)
         self.assertEqual(resource.prlimit(0, resource.RLIMIT_AS, BadSeq()),
                          limits)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux only')
+    @unittest.skipUnless(sys.maxsize > 2**32, 'requires a 64-bit build')
+    @unittest.skipIf(support.check_sanitizer(address=True, memory=True,
+                                             thread=True),
+                     'sanitizers reserve a lot of address space')
+    def test_address_space_limit(self):
+        # Addresses that Python reserves but doesn't use must not count
+        # against a limit set at run time.
+        for func in ('resource.setrlimit(', 'resource.prlimit(0, '):
+            code = f'''if 1:
+                import resource, threading
+                soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+                {func}resource.RLIMIT_AS, (2 << 30, hard))
+                blocks = [bytes(100) for i in range(200_000)]
+                del blocks
+                bytearray(50 << 20)
+                thread = threading.Thread(target=int)
+                thread.start()
+                thread.join()
+                blocks = [bytes(100) for i in range(200_000)]
+            '''
+            with self.subTest(func=func):
+                script_helper.assert_python_ok('-c', code)
 
 
 if __name__ == "__main__":

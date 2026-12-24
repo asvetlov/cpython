@@ -3,6 +3,7 @@
 #endif
 
 #include "Python.h"
+#include "pycore_obmalloc.h"      // _PyMem_ReleaseArenaRegion()
 #include <errno.h>                // errno
 #include <string.h>
 #include <sys/resource.h>         // getrusage()
@@ -23,6 +24,18 @@ module resource
 /*[clinic end generated code: output=da39a3ee5e6b4b0d input=e89d38ed52609d7c]*/
 
 #include "clinic/resource.c.h"
+
+// Call before setting a limit. pymalloc reserves far more addresses than it
+// uses, which must not count against a limit on them.
+static void
+prepare_limit(int resource, const struct rlimit *rl)
+{
+#if defined(USE_ARENA_REGION) && defined(RLIMIT_AS)
+    if (resource == RLIMIT_AS && rl->rlim_cur != RLIM_INFINITY) {
+        (void)_PyMem_ReleaseArenaRegion();
+    }
+#endif
+}
 
 PyDoc_STRVAR(struct_rusage__doc__,
 "struct_rusage: Result from getrusage.\n\n"
@@ -272,6 +285,7 @@ resource_setrlimit_impl(PyObject *module, int resource, PyObject *limits)
         return NULL;
     }
 
+    prepare_limit(resource, &rl);
     if (setrlimit(resource, &rl) == -1) {
         if (errno == EINVAL)
             PyErr_SetString(PyExc_ValueError,
@@ -319,6 +333,9 @@ resource_prlimit_impl(PyObject *module, pid_t pid, int resource,
     if (limits != Py_None) {
         if (py2rlimit(limits, &new_limit) < 0) {
             return NULL;
+        }
+        if (pid == 0 || pid == getpid()) {
+            prepare_limit(resource, &new_limit);
         }
         retval = prlimit(pid, resource, &new_limit, &old_limit);
     }
