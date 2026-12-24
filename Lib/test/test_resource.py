@@ -1,5 +1,6 @@
 import contextlib
 import sys
+import textwrap
 import unittest
 from test import support
 from test.support import import_helper
@@ -235,29 +236,105 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(resource.prlimit(0, resource.RLIMIT_AS, BadSeq()),
                          limits)
 
-    @unittest.skipUnless(sys.platform == 'linux', 'Linux only')
-    @unittest.skipUnless(sys.maxsize > 2**32, 'requires a 64-bit build')
-    @unittest.skipIf(support.check_sanitizer(address=True, memory=True,
-                                             thread=True),
-                     'sanitizers reserve a lot of address space')
-    def test_address_space_limit(self):
-        # Addresses that Python reserves but doesn't use must not count
-        # against a limit set at run time.
-        for func in ('resource.setrlimit(', 'resource.prlimit(0, '):
-            code = f'''if 1:
-                import resource, threading
-                soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-                {func}resource.RLIMIT_AS, (2 << 30, hard))
-                blocks = [bytes(100) for i in range(200_000)]
-                del blocks
-                bytearray(50 << 20)
+
+@unittest.skipUnless(sys.platform == 'linux', 'Linux only')
+@unittest.skipUnless(sys.maxsize > 2**32, 'requires a 64-bit build')
+@unittest.skipIf(support.check_sanitizer(address=True, memory=True, thread=True),
+                 'sanitizers reserve a lot of address space')
+@support.requires_subprocess()
+class AddressSpaceLimitTests(unittest.TestCase):
+    # Addresses that Python reserves but doesn't use must not count against
+    # a limit on them.
+
+    def setUp(self):
+        # Not a decorator: it would skip the whole file without _testcapi
+        if not support.with_pymalloc():
+            self.skipTest('need pymalloc')
+        hard = resource.getrlimit(resource.RLIMIT_AS)[1]
+        if hard != resource.RLIM_INFINITY and hard < 2 << 30:
+            self.skipTest('the hard limit is too low')
+
+    def check(self, code):
+        code = textwrap.dedent("""
+            import mmap, os, resource, subprocess, sys, threading
+            MiB = 1 << 20
+            hard = resource.getrlimit(resource.RLIMIT_AS)[1]
+            def start_thread():
                 thread = threading.Thread(target=int)
                 thread.start()
                 thread.join()
-                blocks = [bytes(100) for i in range(200_000)]
-            '''
-            with self.subTest(func=func):
-                script_helper.assert_python_ok('-c', code)
+            def recurse(n):
+                return n and recurse(n - 1)
+        """) + textwrap.dedent(code)
+        script_helper.assert_python_ok('-c', code, PYTHONMALLOC='pymalloc')
+
+    def test_set_limit(self):
+        # No allocation before the thread: a failed one releases the addresses
+        for call in (
+            'resource.setrlimit(',
+            'resource.prlimit(0, ',
+            'resource.prlimit(os.getpid(), ',
+        ):
+            with self.subTest(call=call):
+                self.check(f"""
+                    {call}resource.RLIMIT_AS, (512 * MiB, hard))
+                    start_thread()
+                    blocks = [bytes(100) for i in range(200_000)]
+                    del blocks
+                    bytearray(50 * MiB)
+                    blocks = [bytes(100) for i in range(200_000)]
+                """)
+
+    def test_set_limit_by_thread_id(self):
+        self.check("""
+            def set_limit():
+                resource.prlimit(threading.get_native_id(), resource.RLIMIT_AS,
+                                 (512 * MiB, hard))
+                mmap.mmap(-1, 50 * MiB).close()
+                done.append(True)
+            done = []
+            thread = threading.Thread(target=set_limit)
+            thread.start()
+            thread.join()
+            assert done
+        """)
+
+    def test_freed_memory(self):
+        # The last block keeps its arena in use
+        for order in 'del blocks; set_limit()', 'set_limit(); del blocks':
+            with self.subTest(order=order):
+                self.check(f"""
+                    def set_limit():
+                        resource.setrlimit(resource.RLIMIT_AS,
+                                           (400 * MiB, hard))
+                    blocks = [bytes(400) for i in range(700_000)]
+                    last = blocks[-1]
+                    {order}
+                    mmap.mmap(-1, 250 * MiB).close()
+                    blocks = [bytes(400) for i in range(100_000)]
+                    assert last == bytes(400)
+                """)
+
+    def test_inherited_limit(self):
+        self.check("""
+            resource.setrlimit(resource.RLIMIT_AS, (1536 * MiB, hard))
+            code = 'import mmap; mmap.mmap(-1, 1 << 30).close()'
+            subprocess.run([sys.executable, '-c', code], check=True)
+        """)
+
+    def test_limit_from_outside(self):
+        for code in 'recurse(900)', 'bytearray(50 * MiB)':
+            with self.subTest(code=code):
+                self.check(f"""
+                    code = (
+                        'import os, resource;'
+                        'hard = resource.getrlimit(resource.RLIMIT_AS)[1];'
+                        'resource.prlimit(os.getppid(), resource.RLIMIT_AS,'
+                        '                 (512 << 20, hard))'
+                    )
+                    subprocess.run([sys.executable, '-c', code], check=True)
+                    {code}
+                """)
 
 
 if __name__ == "__main__":

@@ -474,7 +474,7 @@ _PyRuntimeState_ReInitThreads(_PyRuntimeState *runtime)
         _PyMutex_at_fork_reinit(locks[i]);
     }
 #ifdef USE_ARENA_REGION
-    _PyMem_ArenaRegionAfterFork_Child();
+    _PyMem_ArenaRegionAfterFork();
 #endif
 #ifdef Py_GIL_DISABLED
     for (PyInterpreterState *interp = runtime->interpreters.head;

@@ -7,6 +7,9 @@
 #include <errno.h>                // errno
 #include <string.h>
 #include <sys/resource.h>         // getrusage()
+#ifdef USE_ARENA_REGION
+#  include <sys/syscall.h>        // SYS_tgkill
+#endif
 #include <unistd.h>               // getpagesize()
 
 /* On some systems, these aren't in any header file.
@@ -32,7 +35,7 @@ prepare_limit(int resource, const struct rlimit *rl)
 {
 #if defined(USE_ARENA_REGION) && defined(RLIMIT_AS)
     if (resource == RLIMIT_AS && rl->rlim_cur != RLIM_INFINITY) {
-        (void)_PyMem_ReleaseArenaRegion();
+        _PyMem_ReleaseArenaRegion();
     }
 #endif
 }
@@ -334,9 +337,12 @@ resource_prlimit_impl(PyObject *module, pid_t pid, int resource,
         if (py2rlimit(limits, &new_limit) < 0) {
             return NULL;
         }
-        if (pid == 0 || pid == getpid()) {
+#ifdef USE_ARENA_REGION
+        // The ID of any thread stands for its process
+        if (pid == 0 || syscall(SYS_tgkill, getpid(), pid, 0) == 0) {
             prepare_limit(resource, &new_limit);
         }
+#endif
         retval = prlimit(pid, resource, &new_limit, &old_limit);
     }
     else {
