@@ -663,34 +663,40 @@ typedef struct arena_map_top {
 } arena_map_top_t;
 #endif
 
-/* Address range reserved for the arenas of the main obmalloc state.  With all
- * of them in it, a range check tells whether pymalloc owns an address.  The
- * radix tree only tracks the arenas that are not in the region: those of other
- * states or of a custom arena allocator, and all of them if the reservation
- * fails.
+/* Address range reserved for the arenas of the main obmalloc state.  While all
+ * arenas are in it, a range check tells whether pymalloc owns an address.
+ *
+ * The radix tree tracks all arenas, also those in the region.  It is needed for
+ * arenas outside of the region, and after the region was released: from then on
+ * the addresses between its arenas may belong to somebody else.
+ *
+ * Only for Linux: other systems differ in how to give the memory of an arena
+ * back while keeping its addresses.
  */
 #if defined(WITH_PYMALLOC) && WITH_PYMALLOC_RADIX_TREE \
-    && defined(HAVE_MMAP) && SIZEOF_VOID_P > 4 \
-    && !defined(MS_WINDOWS) && !defined(__EMSCRIPTEN__)
+    && defined(HAVE_MMAP) && SIZEOF_VOID_P > 4 && defined(__linux__)
 #  define USE_ARENA_REGION
-#  define ARENA_REGION_ARENAS ((size_t)1 << 16)
-#  define ARENA_REGION_SIZE (ARENA_REGION_ARENAS << ARENA_BITS)
+/* Size in MiB, can be set with a compiler flag */
+#  ifndef ARENA_REGION_MIB
+#    define ARENA_REGION_MIB 1024
+#  endif
+#  define ARENA_REGION_SLOTS (((size_t)(ARENA_REGION_MIB) << 20) >> ARENA_BITS)
+#  define ARENA_REGION_SIZE (ARENA_REGION_SLOTS << ARENA_BITS)
 #endif
 
 #ifdef USE_ARENA_REGION
 // Export for the 'resource' shared extension
-PyAPI_FUNC(bool) _PyMem_ReleaseArenaRegion(void);
-extern void _PyMem_ArenaRegionBeforeFork(void);
-extern void _PyMem_ArenaRegionAfterFork_Parent(void);
-extern void _PyMem_ArenaRegionAfterFork_Child(void);
+PyAPI_FUNC(void) _PyMem_ReleaseArenaRegion(void);
+extern void _PyMem_ArenaRegionAfterFork(void);
 #endif
 
 struct _obmalloc_usage {
 #ifdef USE_ARENA_REGION
     uintptr_t region_base;
-    uintptr_t region_size;      /* 0 if there is no region */
-    /* arenas tracked by the radix tree */
-    size_t map_arenas;
+    /* 0 if there is no region or it was released */
+    uintptr_t region_size;
+    /* number of arenas outside of the region */
+    size_t other_arenas;
 #endif
     /* The root of radix tree.  Note that by initializing like this, the memory
      * should be in the BSS.  The OS will only memory map pages as the MAP_MID

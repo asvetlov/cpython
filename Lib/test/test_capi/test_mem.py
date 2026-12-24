@@ -210,6 +210,32 @@ class PyMallocArenaTests(unittest.TestCase):
         if int(out) == 0:
             self.skipTest('mlock() is not permitted')
 
+    @support.requires_fork()
+    def test_arenas_in_atfork_handlers(self):
+        # C handlers can run Python code before PyOS_AfterFork_Child()
+        ctypes = import_helper.import_module('ctypes')
+        try:
+            getattr(ctypes.CDLL(None), '__register_atfork')
+        except (AttributeError, OSError, TypeError):
+            self.skipTest('need __register_atfork()')
+        code = textwrap.dedent('''
+            import ctypes, os
+            from test.support import wait_process
+            def handler():
+                blocks = [bytes(400) for i in range(20_000)]
+                calls.append(len(blocks))
+            calls = []
+            handler = ctypes.CFUNCTYPE(None)(handler)
+            register = getattr(ctypes.CDLL(None), '__register_atfork')
+            assert register(handler, handler, handler, None) == 0
+            pid = os.fork()
+            if pid == 0:
+                os._exit(len(calls))
+            wait_process(pid, exitcode=2)
+            assert len(calls) == 2
+        ''')
+        assert_python_ok('-c', code, PYTHONMALLOC='pymalloc')
+
 
 @requires_subprocess()
 @support.requires_gil_enabled("PYTHONMALLOC='malloc' needs GIL build")

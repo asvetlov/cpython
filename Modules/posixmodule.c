@@ -25,7 +25,6 @@
 #include "pycore_long.h"          // _PyLong_IsNegative()
 #include "pycore_moduleobject.h"  // _PyModule_GetState()
 #include "pycore_object.h"        // _PyObject_LookupSpecial()
-#include "pycore_obmalloc.h"      // _PyMem_ArenaRegionBeforeFork()
 #include "pycore_pylifecycle.h"   // _PyOS_URandom()
 #include "pycore_pystate.h"       // _PyInterpreterState_GET()
 #include "pycore_signal.h"        // Py_NSIG
@@ -748,18 +747,11 @@ PyOS_BeforeFork(void)
     _PyEval_StopTheWorldAll(&_PyRuntime);
     HEAD_LOCK(&_PyRuntime);
     _PyWarnings_BeforeFork(interp);
-#ifdef USE_ARENA_REGION
-    // Last: no arena can be allocated until the mutex is released
-    _PyMem_ArenaRegionBeforeFork();
-#endif
 }
 
 void
 PyOS_AfterFork_Parent(void)
 {
-#ifdef USE_ARENA_REGION
-    _PyMem_ArenaRegionAfterFork_Parent();
-#endif
     HEAD_UNLOCK(&_PyRuntime);
     _PyEval_StartTheWorldAll(&_PyRuntime);
 
