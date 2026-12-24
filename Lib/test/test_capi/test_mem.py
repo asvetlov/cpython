@@ -184,6 +184,34 @@ class PyMemDefaultTests(PyMemDebugTests):
 
 
 @requires_subprocess()
+@unittest.skipUnless(support.with_pymalloc(), 'need pymalloc')
+class PyMallocArenaTests(unittest.TestCase):
+    def test_free_locked_arena(self):
+        # Freeing an arena must work if some of its pages are locked in memory.
+        ctypes = import_helper.import_module('ctypes')
+        try:
+            ctypes.CDLL(None).mlock
+        except (AttributeError, OSError, TypeError):
+            self.skipTest('need mlock()')
+        code = textwrap.dedent('''
+            import ctypes, mmap
+            mlock = ctypes.CDLL(None).mlock
+            mlock.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+            blocks = [bytes(400) for i in range(50_000)]
+            # Lock pages in all arenas: any of them may stay in use
+            locked = 0
+            for block in blocks[::1000]:
+                page = id(block) & -mmap.PAGESIZE
+                locked += mlock(page, mmap.PAGESIZE) == 0
+            del block, blocks
+            print(locked)
+        ''')
+        rc, out, err = assert_python_ok('-c', code, PYTHONMALLOC='pymalloc')
+        if int(out) == 0:
+            self.skipTest('mlock() is not permitted')
+
+
+@requires_subprocess()
 @support.requires_gil_enabled("PYTHONMALLOC='malloc' needs GIL build")
 @unittest.skipUnless(support.check_sanitizer(address=True),
                      'need address sanitizer')

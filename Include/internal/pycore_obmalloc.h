@@ -1,5 +1,7 @@
 #ifndef Py_INTERNAL_OBMALLOC_H
 #define Py_INTERNAL_OBMALLOC_H
+
+#include <stdbool.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -661,7 +663,35 @@ typedef struct arena_map_top {
 } arena_map_top_t;
 #endif
 
+/* Address range reserved for the arenas of the main obmalloc state.  With all
+ * of them in it, a range check tells whether pymalloc owns an address.  The
+ * radix tree only tracks the arenas that are not in the region: those of other
+ * states or of a custom arena allocator, and all of them if the reservation
+ * fails.
+ */
+#if defined(WITH_PYMALLOC) && WITH_PYMALLOC_RADIX_TREE \
+    && defined(HAVE_MMAP) && SIZEOF_VOID_P > 4 \
+    && !defined(MS_WINDOWS) && !defined(__EMSCRIPTEN__)
+#  define USE_ARENA_REGION
+#  define ARENA_REGION_ARENAS ((size_t)1 << 16)
+#  define ARENA_REGION_SIZE (ARENA_REGION_ARENAS << ARENA_BITS)
+#endif
+
+#ifdef USE_ARENA_REGION
+// Export for the 'resource' shared extension
+PyAPI_FUNC(bool) _PyMem_ReleaseArenaRegion(void);
+extern void _PyMem_ArenaRegionBeforeFork(void);
+extern void _PyMem_ArenaRegionAfterFork_Parent(void);
+extern void _PyMem_ArenaRegionAfterFork_Child(void);
+#endif
+
 struct _obmalloc_usage {
+#ifdef USE_ARENA_REGION
+    uintptr_t region_base;
+    uintptr_t region_size;      /* 0 if there is no region */
+    /* arenas tracked by the radix tree */
+    size_t map_arenas;
+#endif
     /* The root of radix tree.  Note that by initializing like this, the memory
      * should be in the BSS.  The OS will only memory map pages as the MAP_MID
      * nodes get used (OS pages are demand loaded as needed).
