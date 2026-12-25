@@ -224,17 +224,24 @@ class ResourceTest(unittest.TestCase):
     # Issue 20191: Reference counting bug
     @unittest.skipUnless(hasattr(resource, 'prlimit'), 'no prlimit')
     @support.requires_linux_version(2, 6, 36)
+    @support.requires_subprocess()
     def test_prlimit_refcount(self):
-        class BadSeq:
-            def __len__(self):
-                return 2
-            def __getitem__(self, key):
-                lim = limits[key]
-                return lim - 1 if lim > 0 else lim + sys.maxsize*2  # new reference
+        # In a subprocess, because an unprivileged process can't raise
+        # the hard limit back
+        code = textwrap.dedent("""
+            import resource, sys
 
-        limits = resource.getrlimit(resource.RLIMIT_AS)
-        self.assertEqual(resource.prlimit(0, resource.RLIMIT_AS, BadSeq()),
-                         limits)
+            class BadSeq:
+                def __len__(self):
+                    return 2
+                def __getitem__(self, key):
+                    lim = limits[key]
+                    return lim - 1 if lim > 0 else lim + sys.maxsize*2  # new reference
+
+            limits = resource.getrlimit(resource.RLIMIT_AS)
+            assert resource.prlimit(0, resource.RLIMIT_AS, BadSeq()) == limits
+        """)
+        script_helper.assert_python_ok('-c', code)
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'Linux only')
@@ -250,9 +257,8 @@ class AddressSpaceLimitTests(unittest.TestCase):
         # Not a decorator: it would skip the whole file without _testcapi
         if not support.with_pymalloc():
             self.skipTest('need pymalloc')
-        hard = resource.getrlimit(resource.RLIMIT_AS)[1]
-        if hard != resource.RLIM_INFINITY and hard < 2 << 30:
-            self.skipTest('the hard limit is too low')
+        if resource.getrlimit(resource.RLIMIT_AS)[0] != resource.RLIM_INFINITY:
+            self.skipTest('Python reserves no addresses under a limit')
 
     def check(self, code):
         code = textwrap.dedent("""
