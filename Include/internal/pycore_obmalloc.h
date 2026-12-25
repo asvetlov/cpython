@@ -670,16 +670,23 @@ typedef struct arena_map_top {
  * arenas outside of the region, and after the region was released: from then on
  * the addresses between its arenas may belong to somebody else.
  *
- * Only for Linux: other systems differ in how to give the memory of an arena
- * back while keeping its addresses.
+ * Not for 32-bit systems, including WebAssembly: they have no addresses to spare.
  */
-#if defined(WITH_PYMALLOC) && WITH_PYMALLOC_RADIX_TREE \
-    && defined(HAVE_MMAP) && SIZEOF_VOID_P > 4 && defined(__linux__)
+#if defined(WITH_PYMALLOC) && WITH_PYMALLOC_RADIX_TREE && SIZEOF_VOID_P > 4 \
+    && (defined(MS_WINDOWS) || defined(HAVE_MMAP)) && !defined(__CYGWIN__)
 #  define USE_ARENA_REGION
 /* Sizes in MiB, can be set with compiler flags: for the main state and for each
  * interpreter with its own one */
+#  ifdef __APPLE__
+#    include <TargetConditionals.h>
+#  endif
 #  ifndef ARENA_REGION_MIB
-#    define ARENA_REGION_MIB 1024
+#    if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+/* Apps have less address space, and Python shares it with the rest of the app */
+#      define ARENA_REGION_MIB 256
+#    else
+#      define ARENA_REGION_MIB 1024
+#    endif
 #  endif
 #  ifndef ARENA_REGION_ISOLATED_MIB
 #    define ARENA_REGION_ISOLATED_MIB 64
@@ -691,8 +698,10 @@ typedef struct arena_map_top {
 #endif
 
 #ifdef USE_ARENA_REGION
+#ifndef MS_WINDOWS
 // Export for the 'resource' shared extension
 PyAPI_FUNC(void) _PyMem_ReleaseArenaRegions(void);
+#endif
 extern void _PyMem_ArenaRegionsAfterFork(void);
 extern void _PyMem_FiniArenaRegion(PyInterpreterState *interp);
 

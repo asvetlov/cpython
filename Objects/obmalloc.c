@@ -2154,7 +2154,9 @@ arena_map_is_used(OMState *state, pymem_block *p)
 #endif /* WITH_PYMALLOC_RADIX_TREE */
 
 #ifdef USE_ARENA_REGION
-#include <sys/resource.h>         // getrlimit()
+#ifndef MS_WINDOWS
+#  include <sys/resource.h>       // getrlimit()
+#endif
 
 // The states that have reserved a region
 static struct {
@@ -2163,15 +2165,43 @@ static struct {
     OMState *head;
 } arena_regions;
 
+#ifdef MS_WINDOWS
+static void *
+arena_region_map(size_t size)
+{
+    return VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+static bool
+arena_region_commit(void *arena)
+{
+    return VirtualAlloc(arena, ARENA_SIZE, MEM_COMMIT, PAGE_READWRITE) != NULL;
+}
+
+// Gives the memory back, but keeps the addresses
+static bool
+arena_region_decommit(void *arena)
+{
+    return VirtualFree(arena, ARENA_SIZE, MEM_DECOMMIT);
+}
+#else
 // If addr isn't NULL, replaces the mapping there
 static void *
-arena_region_map(void *addr, size_t size)
+arena_region_map_at(void *addr, size_t size)
 {
-    int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+    int prot = PROT_NONE;
+#ifdef PROT_MPROTECT
+    // NetBSD: what mprotect() may allow later
+    prot |= PROT_MPROTECT(PROT_READ | PROT_WRITE);
+#endif
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
     if (addr != NULL) {
         flags |= MAP_FIXED;
     }
-    void *mem = mmap(addr, size, PROT_NONE, flags, -1, 0);
+    void *mem = mmap(addr, size, prot, flags, -1, 0);
     if (mem == MAP_FAILED) {
         return NULL;
     }
@@ -2183,22 +2213,67 @@ arena_region_map(void *addr, size_t size)
     return mem;
 }
 
+static void *
+arena_region_map(size_t size)
+{
+    return arena_region_map_at(NULL, size);
+}
+
+static bool
+arena_region_commit(void *arena)
+{
+    if (mprotect(arena, ARENA_SIZE, PROT_READ | PROT_WRITE) < 0) {
+        return false;
+    }
+#ifdef MADV_DODUMP
+    (void)madvise(arena, ARENA_SIZE, MADV_DODUMP);
+#endif
+#ifdef MADV_HUGEPAGE
+    (void)madvise(arena, ARENA_SIZE, MADV_HUGEPAGE);
+#endif
+    return true;
+}
+
+// Gives the memory back, but keeps the addresses. A new mapping does it on all
+// systems, unlike madvise(). It also drops locks and the charge for committed
+// memory.
+static bool
+arena_region_decommit(void *arena)
+{
+    return arena_region_map_at(arena, ARENA_SIZE) != NULL;
+}
+#endif
+
+// For an arena whose addresses can't be used again
+static void
+arena_region_discard(void *arena)
+{
+#ifdef MS_WINDOWS
+    (void)VirtualFree(arena, ARENA_SIZE, MEM_DECOMMIT);
+#elif defined(MADV_DONTNEED)
+    (void)madvise(arena, ARENA_SIZE, MADV_DONTNEED);
+#endif
+}
+
 static void
 arena_region_reserve_locked(OMState *state)
 {
-    // The reserved addresses would count against the limit
-    struct rlimit rl;
-    if (arena_regions.released
-        || (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY))
-    {
+    if (arena_regions.released) {
         return;
     }
+#ifdef RLIMIT_AS
+    // The reserved addresses would count against the limit
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        return;
+    }
+#endif
     size_t slots = ARENA_REGION_SLOTS(state == &obmalloc_state_main
                                       ? ARENA_REGION_MIB
                                       : ARENA_REGION_ISOLATED_MIB);
     // Room to align it to the arena size
     size_t size = (slots + 1) << ARENA_BITS;
-    void *mem = arena_region_map(NULL, size);
+    void *mem = arena_region_map(size);
     if (mem == NULL) {
         return;
     }
@@ -2244,6 +2319,35 @@ arena_region_slot_is_used(OMState *state, size_t slot)
     return state->region.used[slot / 64] >> slot % 64 & 1;
 }
 
+// Unmaps all addresses without an arena
+static void
+arena_region_unmap_free(OMState *state)
+{
+    uintptr_t start = state->region.start;
+#ifdef MS_WINDOWS
+    // A reservation can only be released as a whole
+    for (size_t i = 0; i < Py_ARRAY_LENGTH(state->region.used); i++) {
+        if (state->region.used[i] != 0) {
+            return;
+        }
+    }
+    (void)VirtualFree((void *)start, 0, MEM_RELEASE);
+#else
+    for (size_t slot = 0; slot < state->region.slots; slot++) {
+        if (arena_region_slot_is_used(state, slot)) {
+            uintptr_t arena = state->usage.region_base + (slot << ARENA_BITS);
+            if (start < arena) {
+                (void)munmap((void *)start, arena - start);
+            }
+            start = arena + ARENA_SIZE;
+        }
+    }
+    if (start < state->region.end) {
+        (void)munmap((void *)start, state->region.end - start);
+    }
+#endif
+}
+
 // Gives up all addresses without an arena, for good. The arenas stay valid, but
 // only the radix tree knows them from now on.
 static void
@@ -2254,24 +2358,12 @@ arena_region_release(OMState *state)
         // Before unmapping: the addresses may be reused at once. This single
         // store is all that a child needs to see if another thread forks now.
         _Py_atomic_store_uintptr_release(&state->usage.region_size, 0);
-        uintptr_t start = state->region.start;
-        for (size_t slot = 0; slot < state->region.slots; slot++) {
-            if (arena_region_slot_is_used(state, slot)) {
-                uintptr_t arena = state->usage.region_base
-                                  + (slot << ARENA_BITS);
-                if (start < arena) {
-                    (void)munmap((void *)start, arena - start);
-                }
-                start = arena + ARENA_SIZE;
-            }
-        }
-        if (start < state->region.end) {
-            (void)munmap((void *)start, state->region.end - start);
-        }
+        arena_region_unmap_free(state);
     }
     PyMutex_Unlock(&state->region.mutex);
 }
 
+#ifndef MS_WINDOWS
 void
 _PyMem_ReleaseArenaRegions(void)
 {
@@ -2284,6 +2376,7 @@ _PyMem_ReleaseArenaRegions(void)
     }
     PyMutex_Unlock(&arena_regions.mutex);
 }
+#endif
 
 // Call before freeing the state of an interpreter. Arenas that are still in use
 // stay mapped.
@@ -2326,15 +2419,9 @@ arena_region_alloc_locked(OMState *state)
         return NULL;
     }
     void *arena = (void *)(state->usage.region_base + (slot << ARENA_BITS));
-    if (mprotect(arena, ARENA_SIZE, PROT_READ | PROT_WRITE) < 0) {
+    if (!arena_region_commit(arena)) {
         return NULL;
     }
-#ifdef MADV_DODUMP
-    (void)madvise(arena, ARENA_SIZE, MADV_DODUMP);
-#endif
-#ifdef MADV_HUGEPAGE
-    (void)madvise(arena, ARENA_SIZE, MADV_HUGEPAGE);
-#endif
     state->region.used[slot / 64] |= (uint64_t)1 << slot % 64;
     return arena;
 }
@@ -2382,27 +2469,27 @@ arena_region_free(OMState *state, uintptr_t address)
     if (!PyMutex_LockFast(&state->region.mutex)) {
         // It is being released. Rare enough to give up the addresses: the slot
         // stays used and mapped, so that nobody can get them.
-        (void)madvise(arena, ARENA_SIZE, MADV_DONTNEED);
+        arena_region_discard(arena);
         errno = saved_errno;
         return;
     }
-    bool freed = true;
+    bool freed;
+#ifndef MS_WINDOWS
     if (_Py_atomic_load_uintptr_relaxed(&state->usage.region_size) == 0) {
-        if (munmap(arena, ARENA_SIZE) < 0) {
-            // Still mapped: keep the slot, see above
-            (void)madvise(arena, ARENA_SIZE, MADV_DONTNEED);
-            freed = false;
-        }
+        freed = munmap(arena, ARENA_SIZE) == 0;
     }
-    // A new mapping also drops locks and the charge for committed memory, but it
-    // may be refused. All that can fail then is giving the memory back.
-    else if (arena_region_map(arena, ARENA_SIZE) == NULL) {
-        (void)madvise(arena, ARENA_SIZE, MADV_DONTNEED);
-        (void)mprotect(arena, ARENA_SIZE, PROT_NONE);
+    else
+#endif
+    {
+        freed = arena_region_decommit(arena);
     }
     if (freed) {
         state->region.used[slot / 64] &= ~((uint64_t)1 << slot % 64);
         state->region.first_word = Py_MIN(state->region.first_word, slot / 64);
+    }
+    else {
+        // Keep the slot, see above
+        arena_region_discard(arena);
     }
     PyMutex_Unlock(&state->region.mutex);
     errno = saved_errno;
@@ -3932,7 +4019,7 @@ static void
 free_obmalloc_arenas(PyInterpreterState *interp)
 {
     OMState *state = interp->obmalloc;
-#ifdef USE_ARENA_REGION
+#if defined(USE_ARENA_REGION) && !defined(MS_WINDOWS)
     // Without a region, the arenas are unmapped rather than reserved again,
     // which needs a thread state
     arena_region_release(state);

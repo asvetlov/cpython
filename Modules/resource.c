@@ -7,7 +7,7 @@
 #include <errno.h>                // errno
 #include <string.h>
 #include <sys/resource.h>         // getrusage()
-#ifdef USE_ARENA_REGION
+#ifdef __linux__
 #  include <sys/syscall.h>        // SYS_tgkill
 #endif
 #include <unistd.h>               // getpagesize()
@@ -341,7 +341,10 @@ resource_prlimit_impl(PyObject *module, pid_t pid, int resource,
         // Only if it's this process. Linux also accepts the ID of any of its
         // threads: signal 0 checks that there is such a thread.
         if (pid == 0 || pid == getpid()
-            || syscall(SYS_tgkill, getpid(), pid, 0) == 0)
+#ifdef __linux__
+            || syscall(SYS_tgkill, getpid(), pid, 0) == 0
+#endif
+           )
         {
             prepare_limit(resource, &new_limit);
         }
