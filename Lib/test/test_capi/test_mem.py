@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import textwrap
 import unittest
 
@@ -209,6 +210,25 @@ class PyMallocArenaTests(unittest.TestCase):
         rc, out, err = assert_python_ok('-c', code, PYTHONMALLOC='pymalloc')
         if int(out) == 0:
             self.skipTest('mlock() is not permitted')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'needs /proc/self/statm')
+    @unittest.skipIf(support.check_sanitizer(address=True, memory=True, thread=True),
+                     'sanitizers reserve a lot of address space')
+    def test_no_reserve(self):
+        import_helper.import_module('_interpreters')
+        code = textwrap.dedent('''
+            import mmap
+            from concurrent import interpreters
+            fill = 'blocks = [bytes(400) for i in range(10_000)]'
+            exec(fill)
+            interp = interpreters.create()
+            interp.exec(fill)
+            with open('/proc/self/statm') as f:
+                print(int(f.read().split()[0]) * mmap.PAGESIZE)
+        ''')
+        rc, out, err = assert_python_ok('-c', code, PYTHONMALLOC='pymalloc',
+                                        PYTHON_PYMALLOC_RESERVE='0')
+        self.assertLess(int(out), 1 << 30)
 
     @support.requires_fork()
     def test_arenas_in_atfork_handlers(self):

@@ -2555,6 +2555,7 @@ arena_region_alloc(OMState *state)
 {
     if (_PyObject_Arena.alloc != _PyMem_ArenaAlloc
         || _PyObject_Arena.free != _PyMem_ArenaFree
+        || !_PyRuntime.allocators.use_arena_regions
 #ifdef PYMALLOC_USE_HUGEPAGES
         || _PyRuntime.allocators.use_hugepages
 #endif
