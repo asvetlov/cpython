@@ -671,14 +671,15 @@ typedef struct arena_map_top {
  * arenas outside of regions, and after a region was released: from then on
  * the addresses between its arenas may belong to somebody else.
  *
- * Not for 32-bit systems, including WebAssembly: they have no addresses to spare.
+ * Not for 32-bit systems: they have no addresses to spare.
+ * Not for WebAssembly: mmap() allocates memory there, not only addresses.
  * Not for Solaris: a reservation takes swap space there.  With MAP_NORESERVE it
  * doesn't, but then a process that runs out of swap crashes on a write to a new
  * arena.
  */
 #if defined(WITH_PYMALLOC) && WITH_PYMALLOC_RADIX_TREE && SIZEOF_VOID_P > 4 \
     && (defined(MS_WINDOWS) || defined(HAVE_MMAP)) && !defined(__CYGWIN__) \
-    && !defined(__sun)
+    && !defined(__sun) && !defined(__wasm__)
 #  define USE_ARENA_REGION
 #  ifdef __APPLE__
 #    include <TargetConditionals.h>

@@ -2156,6 +2156,10 @@ arena_map_is_used(OMState *state, pymem_block *p)
 #ifdef USE_ARENA_REGION
 #ifndef MS_WINDOWS
 #  include <sys/resource.h>       // getrlimit()
+#  ifndef MAP_ANONYMOUS
+     // Old macOS SDKs
+#    define MAP_ANONYMOUS MAP_ANON
+#  endif
 #endif
 
 #ifdef MS_WINDOWS
