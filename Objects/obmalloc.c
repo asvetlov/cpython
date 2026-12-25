@@ -2900,15 +2900,14 @@ _PyObject_FreeMiss(void *mem)
 #endif
 
 #ifdef _Py_SIZED_FREELISTS
-static_assert(INDEX2SIZE(0) == Py_SIZED_FREELIST_MINSIZE
-              && SMALL_REQUEST_THRESHOLD == Py_SIZED_FREELIST_MAXSIZE
-              && ALIGNMENT == Py_SIZED_FREELIST_ALIGN,
-              "size classes must match pymalloc's");
-
 // pymalloc's size class index of mem. Sets *found to 0 if it isn't pymalloc's.
 static inline uint
 pooled_size_index(OMState *state, void *mem, int *found)
 {
+    static_assert(INDEX2SIZE(0) == Py_SIZED_FREELIST_MINSIZE
+                  && SMALL_REQUEST_THRESHOLD == Py_SIZED_FREELIST_MAXSIZE
+                  && ALIGNMENT == Py_SIZED_FREELIST_ALIGN,
+                  "size classes must match pymalloc's");
 #ifdef WITH_VALGRIND
     if (UNLIKELY(running_on_valgrind > 0)) {
         *found = 0;
