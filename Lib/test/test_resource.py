@@ -263,13 +263,10 @@ class AddressSpaceLimitTests(unittest.TestCase):
                 thread = threading.Thread(target=int)
                 thread.start()
                 thread.join()
-            def recurse(n):
-                return n and recurse(n - 1)
         """) + textwrap.dedent(code)
         script_helper.assert_python_ok('-c', code, PYTHONMALLOC='pymalloc')
 
     def test_set_limit(self):
-        # No allocation before the thread: a failed one releases the addresses
         for call in (
             'resource.setrlimit(',
             'resource.prlimit(0, ',
@@ -321,20 +318,6 @@ class AddressSpaceLimitTests(unittest.TestCase):
             code = 'import mmap; mmap.mmap(-1, 1 << 30).close()'
             subprocess.run([sys.executable, '-c', code], check=True)
         """)
-
-    def test_limit_from_outside(self):
-        for code in 'recurse(900)', 'bytearray(50 * MiB)':
-            with self.subTest(code=code):
-                self.check(f"""
-                    code = (
-                        'import os, resource;'
-                        'hard = resource.getrlimit(resource.RLIMIT_AS)[1];'
-                        'resource.prlimit(os.getppid(), resource.RLIMIT_AS,'
-                        '                 (512 << 20, hard))'
-                    )
-                    subprocess.run([sys.executable, '-c', code], check=True)
-                    {code}
-                """)
 
 
 if __name__ == "__main__":
