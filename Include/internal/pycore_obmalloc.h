@@ -744,6 +744,7 @@ struct _obmalloc_regions {
 struct _obmalloc_region_states {
     PyMutex mutex;
     int released;               // don't reserve any more
+    Py_ssize_t nregions;        // reserved by all states
     struct _obmalloc_state *head;
 };
 #endif

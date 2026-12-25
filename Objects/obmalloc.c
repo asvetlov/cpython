@@ -2249,6 +2249,29 @@ arena_region_discard(void *arena)
 #endif
 }
 
+// All regions together may take 1/8 of the address space. It is not much more
+// than 256 GiB on some systems, and each isolated interpreter has a region.
+static Py_ssize_t
+arena_regions_max(void)
+{
+#if defined(MS_WINDOWS)
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    uintptr_t top = (uintptr_t)info.lpMaximumApplicationAddress;
+#elif defined(__APPLE__)
+    // The stack can be at a low address
+#  if TARGET_OS_IPHONE
+    uintptr_t top = (uintptr_t)1 << 36;
+#  else
+    uintptr_t top = (uintptr_t)1 << 47;
+#  endif
+#else
+    // Stacks are near the top
+    uintptr_t top = _Py_get_machine_stack_pointer();
+#endif
+    return (Py_ssize_t)(top / 8 / (2 * ARENA_REGION_SIZE));
+}
+
 static struct _obmalloc_region *
 arena_region_reserve(OMState *state)
 {
@@ -2264,16 +2287,20 @@ arena_region_reserve(OMState *state)
         return NULL;
     }
 #endif
-    struct _obmalloc_region *region = PyMem_RawCalloc(1, sizeof(*region));
+    Py_ssize_t *nregions = &_PyRuntime.obmalloc.region_states.nregions;
+    struct _obmalloc_region *region = NULL;
+    if (_Py_atomic_add_ssize(nregions, 1) >= arena_regions_max()) {
+        goto error;
+    }
+    region = PyMem_RawCalloc(1, sizeof(*region));
     if (region == NULL) {
-        return NULL;
+        goto error;
     }
     // Room to align it. The rest is never used, but it costs only addresses.
     size_t size = 2 * ARENA_REGION_SIZE;
     void *mem = arena_region_map(size);
     if (mem == NULL) {
-        PyMem_RawFree(region);
-        return NULL;
+        goto error;
     }
     region->start = (uintptr_t)mem;
     region->end = (uintptr_t)mem + size;
@@ -2282,8 +2309,7 @@ arena_region_reserve(OMState *state)
     if (region->base >> ARENA_REGION_ADDRESS_BITS != 0) {
         // The table can't tell it from other addresses
         (void)munmap(mem, size);
-        PyMem_RawFree(region);
-        return NULL;
+        goto error;
     }
 #endif
 
@@ -2298,6 +2324,11 @@ arena_region_reserve(OMState *state)
         &state->usage.region_map[ARENA_REGION_MAP_INDEX(region->base)],
         ARENA_REGION_ACTIVE);
     return region;
+
+error:
+    _Py_atomic_add_ssize(nregions, -1);
+    PyMem_RawFree(region);
+    return NULL;
 }
 
 static void
@@ -2349,9 +2380,10 @@ arena_region_unmap_free(struct _obmalloc_region *region)
 {
 #ifdef MS_WINDOWS
     // A reservation can only be released as a whole
-    if (region->nused == 0) {
-        (void)VirtualFree((void *)region->start, 0, MEM_RELEASE);
+    if (region->nused != 0) {
+        return;
     }
+    (void)VirtualFree((void *)region->start, 0, MEM_RELEASE);
 #else
     uintptr_t start = region->start;
     for (size_t slot = 0; slot < ARENA_REGION_SLOTS; slot++) {
@@ -2367,6 +2399,7 @@ arena_region_unmap_free(struct _obmalloc_region *region)
         (void)munmap((void *)start, region->end - start);
     }
 #endif
+    _Py_atomic_add_ssize(&_PyRuntime.obmalloc.region_states.nregions, -1);
 }
 
 // Gives up all addresses without an arena, for good. The arenas stay valid, but
