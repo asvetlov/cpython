@@ -734,6 +734,13 @@ struct _obmalloc_regions {
     struct _obmalloc_state *next;
     struct _obmalloc_region *head;
 };
+
+// The states that may have regions
+struct _obmalloc_region_states {
+    PyMutex mutex;
+    int released;               // don't reserve any more
+    struct _obmalloc_state *head;
+};
 #endif
 
 struct _obmalloc_usage {
@@ -765,6 +772,9 @@ struct _obmalloc_usage {
 struct _obmalloc_global_state {
     int dump_debug_stats;
     Py_ssize_t interpreter_leaks;
+#ifdef USE_ARENA_REGION
+    struct _obmalloc_region_states region_states;
+#endif
 };
 
 struct _obmalloc_state {

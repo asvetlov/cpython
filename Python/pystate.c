@@ -415,7 +415,15 @@ _PyRuntimeState_Init(_PyRuntimeState *runtime)
     if (runtime->_initialized) {
         // Py_Initialize() must be running again.
         // Reset to _PyRuntimeState_INIT.
+#ifdef USE_ARENA_REGION
+        // The main obmalloc state survives, with its arenas and regions
+        struct _obmalloc_region_states region_states =
+            runtime->obmalloc.region_states;
+#endif
         memcpy(runtime, &initial, sizeof(*runtime));
+#ifdef USE_ARENA_REGION
+        runtime->obmalloc.region_states = region_states;
+#endif
         // Preserve the cookie from the original runtime.
         memcpy(runtime->debug_offsets.cookie, _Py_Debug_Cookie, 8);
         assert(!runtime->_initialized);

@@ -642,6 +642,23 @@ class EmbeddingTests(EmbeddingTestsMixin, unittest.TestCase):
         out, err = self.run_embedded_interpreter("test_repeated_init_exec", code)
         self.assertEqual(out, '1\n2\n3\n' * INIT_LOOPS)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux only')
+    @unittest.skipUnless(sys.maxsize > 2**32, 'requires a 64-bit build')
+    @unittest.skipIf(support.check_sanitizer(address=True, memory=True,
+                                             thread=True),
+                     'sanitizers reserve a lot of address space')
+    @unittest.skipUnless(support.with_pymalloc(), 'need pymalloc')
+    def test_repeated_init_address_space_limit(self):
+        # The addresses that pymalloc reserved before Py_Finalize() must not
+        # count against a limit that is set after the next Py_Initialize()
+        code = textwrap.dedent("""
+            import mmap, resource
+            hard = resource.getrlimit(resource.RLIMIT_AS)[1]
+            resource.setrlimit(resource.RLIMIT_AS, (512 << 20, hard))
+            mmap.mmap(-1, 100 << 20).close()
+        """)
+        self.run_embedded_interpreter("test_repeated_init_exec", "pass", code)
+
     @staticmethod
     def _nogil_filtered_err(err: str, mod_name: str) -> str:
         if not support.Py_GIL_DISABLED:
