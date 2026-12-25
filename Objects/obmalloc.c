@@ -2490,9 +2490,11 @@ arena_region_alloc_locked(OMState *state)
             return NULL;
         }
     }
-    size_t slot = 0;
+    // The base has lost the lower bits of a random address. Start at a slot that
+    // depends on them, to make the addresses of objects harder to guess.
+    size_t slot = (region->start >> ARENA_BITS) % ARENA_REGION_SLOTS;
     while (arena_region_slot_is_used(region, slot)) {
-        slot++;
+        slot = (slot + 1) % ARENA_REGION_SLOTS;
     }
     void *arena = (void *)(region->base + (slot << ARENA_BITS));
     if (!arena_region_commit(arena)) {
