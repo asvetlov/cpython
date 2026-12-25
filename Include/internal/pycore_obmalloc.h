@@ -783,9 +783,9 @@ struct _obmalloc_state {
     struct _obmalloc_mgmt mgmt;
 #if WITH_PYMALLOC_RADIX_TREE
     struct _obmalloc_usage usage;
-#endif
 #ifdef USE_ARENA_REGION
     struct _obmalloc_regions regions;
+#endif
 #endif
 };
 

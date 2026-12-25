@@ -2560,7 +2560,6 @@ arena_free(OMState *state, uintptr_t address)
 #if WITH_PYMALLOC_RADIX_TREE
     /* mark arena region as not under control of obmalloc */
     arena_map_mark_used(state, address, 0);
-#endif
 #ifdef USE_ARENA_REGION
     struct _obmalloc_region *region = arena_region_find(state, address);
     if (region != NULL) {
@@ -2568,6 +2567,7 @@ arena_free(OMState *state, uintptr_t address)
         return;
     }
     state->usage.other_arenas--;
+#endif
 #endif
     _PyObject_Arena.free(_PyObject_Arena.ctx, (void *)address, ARENA_SIZE);
 }
