@@ -474,7 +474,7 @@ _PyRuntimeState_ReInitThreads(_PyRuntimeState *runtime)
         _PyMutex_at_fork_reinit(locks[i]);
     }
 #ifdef USE_ARENA_REGION
-    _PyMem_ArenaRegionAfterFork();
+    _PyMem_ArenaRegionsAfterFork();
 #endif
 #ifdef Py_GIL_DISABLED
     for (PyInterpreterState *interp = runtime->interpreters.head;
@@ -579,6 +579,9 @@ free_interpreter(PyInterpreterState *interp)
     if (interp != &_PyRuntime._main_interpreter) {
         if (_PyMem_obmalloc_state_on_heap(interp)) {
             // interpreter has its own obmalloc state, free it
+#ifdef USE_ARENA_REGION
+            _PyMem_FiniArenaRegion(interp);
+#endif
             PyMem_RawFree(interp->obmalloc);
             interp->obmalloc = NULL;
         }

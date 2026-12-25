@@ -663,8 +663,8 @@ typedef struct arena_map_top {
 } arena_map_top_t;
 #endif
 
-/* Address range reserved for the arenas of the main obmalloc state.  While all
- * arenas are in it, a range check tells whether pymalloc owns an address.
+/* Address range reserved for the arenas of an obmalloc state.  While all arenas
+ * are in it, a range check tells whether pymalloc owns an address.
  *
  * The radix tree tracks all arenas, also those in the region.  It is needed for
  * arenas outside of the region, and after the region was released: from then on
@@ -676,18 +676,40 @@ typedef struct arena_map_top {
 #if defined(WITH_PYMALLOC) && WITH_PYMALLOC_RADIX_TREE \
     && defined(HAVE_MMAP) && SIZEOF_VOID_P > 4 && defined(__linux__)
 #  define USE_ARENA_REGION
-/* Size in MiB, can be set with a compiler flag */
+/* Sizes in MiB, can be set with compiler flags: for the main state and for each
+ * interpreter with its own one */
 #  ifndef ARENA_REGION_MIB
 #    define ARENA_REGION_MIB 1024
 #  endif
-#  define ARENA_REGION_SLOTS (((size_t)(ARENA_REGION_MIB) << 20) >> ARENA_BITS)
-#  define ARENA_REGION_SIZE (ARENA_REGION_SLOTS << ARENA_BITS)
+#  ifndef ARENA_REGION_ISOLATED_MIB
+#    define ARENA_REGION_ISOLATED_MIB 64
+#  endif
+#  define ARENA_REGION_SLOTS(MIB) (((size_t)(MIB) << 20) >> ARENA_BITS)
+#  define ARENA_REGION_MAX_SLOTS \
+    ARENA_REGION_SLOTS((ARENA_REGION_MIB) > (ARENA_REGION_ISOLATED_MIB) \
+                       ? (ARENA_REGION_MIB) : (ARENA_REGION_ISOLATED_MIB))
 #endif
 
 #ifdef USE_ARENA_REGION
 // Export for the 'resource' shared extension
-PyAPI_FUNC(void) _PyMem_ReleaseArenaRegion(void);
-extern void _PyMem_ArenaRegionAfterFork(void);
+PyAPI_FUNC(void) _PyMem_ReleaseArenaRegions(void);
+extern void _PyMem_ArenaRegionsAfterFork(void);
+extern void _PyMem_FiniArenaRegion(PyInterpreterState *interp);
+
+struct _obmalloc_region {
+    // The state's GIL is not enough: interpreters with their own GIL may release
+    // the region. They are the only ones to compete for the mutex with the
+    // GIL's owner, who must not wait for it: after fork() in another thread,
+    // nobody unlocks it before _PyMem_ArenaRegionsAfterFork().
+    PyMutex mutex;
+    bool reserved;              // whether reserving was tried
+    struct _obmalloc_state *next;
+    uintptr_t start, end;       // of the reserved addresses
+    size_t slots;               // number of arenas that fit, 0 without a region
+    size_t first_word;          // no free slot in the words before it
+    // Slots with an arena. Changed only with the GIL and the mutex.
+    uint64_t used[(ARENA_REGION_MAX_SLOTS + 63) / 64];
+};
 #endif
 
 struct _obmalloc_usage {
@@ -725,6 +747,9 @@ struct _obmalloc_state {
     struct _obmalloc_mgmt mgmt;
 #if WITH_PYMALLOC_RADIX_TREE
     struct _obmalloc_usage usage;
+#endif
+#ifdef USE_ARENA_REGION
+    struct _obmalloc_region region;
 #endif
 };
 

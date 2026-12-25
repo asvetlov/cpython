@@ -3,7 +3,7 @@
 #endif
 
 #include "Python.h"
-#include "pycore_obmalloc.h"      // _PyMem_ReleaseArenaRegion()
+#include "pycore_obmalloc.h"      // _PyMem_ReleaseArenaRegions()
 #include <errno.h>                // errno
 #include <string.h>
 #include <sys/resource.h>         // getrusage()
@@ -35,7 +35,7 @@ prepare_limit(int resource, const struct rlimit *rl)
 {
 #if defined(USE_ARENA_REGION) && defined(RLIMIT_AS)
     if (resource == RLIMIT_AS && rl->rlim_cur != RLIM_INFINITY) {
-        _PyMem_ReleaseArenaRegion();
+        _PyMem_ReleaseArenaRegions();
     }
 #endif
 }
@@ -338,8 +338,11 @@ resource_prlimit_impl(PyObject *module, pid_t pid, int resource,
             return NULL;
         }
 #ifdef USE_ARENA_REGION
-        // The ID of any thread stands for its process
-        if (pid == 0 || syscall(SYS_tgkill, getpid(), pid, 0) == 0) {
+        // Only if it's this process. Linux also accepts the ID of any of its
+        // threads: signal 0 checks that there is such a thread.
+        if (pid == 0 || pid == getpid()
+            || syscall(SYS_tgkill, getpid(), pid, 0) == 0)
+        {
             prepare_limit(resource, &new_limit);
         }
 #endif

@@ -319,6 +319,52 @@ class AddressSpaceLimitTests(unittest.TestCase):
             subprocess.run([sys.executable, '-c', code], check=True)
         """)
 
+    def test_isolated_interpreters(self):
+        # Their addresses are released too, whoever sets the limit
+        import_helper.import_module('_interpreters')
+        for set_limit in 'exec(code)', 'interps[0].exec(code)':
+            with self.subTest(set_limit=set_limit):
+                self.check(f"""
+                    from concurrent import interpreters
+                    fill = ('blocks = [bytes(400) for i in range(20_000)];'
+                            'last = blocks[-1]')
+                    interps = [interpreters.create() for i in range(10)]
+                    for interp in interps:
+                        interp.exec(fill)
+                    interps.pop(3).close()
+                    interps.pop().close()
+                    code = ('import resource;'
+                            'resource.setrlimit(resource.RLIMIT_AS,'
+                            f'                   ({{400 * MiB}}, {{hard}}))')
+                    {set_limit}
+                    mmap.mmap(-1, 100 * MiB).close()
+                    interps.append(interpreters.create())
+                    interps[-1].exec(fill)
+                    for interp in interps:
+                        interp.exec('del blocks;' + fill)
+                        interp.exec('assert last == bytes(400)')
+                        interp.close()
+                """)
+
+    def test_closed_interpreters(self):
+        # They must give their addresses back
+        import_helper.import_module('_interpreters')
+        self.check("""
+            from concurrent import interpreters
+            def address_space():
+                with open('/proc/self/statm') as f:
+                    return int(f.read().split()[0]) * mmap.PAGESIZE
+            def use_interpreter():
+                interp = interpreters.create()
+                interp.exec('blocks = [bytes(400) for i in range(20_000)]')
+                interp.close()
+            use_interpreter()
+            before = address_space()
+            for i in range(10):
+                use_interpreter()
+            assert address_space() - before < 200 * MiB
+        """)
+
 
 if __name__ == "__main__":
     unittest.main()
