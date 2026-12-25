@@ -296,6 +296,31 @@ class AddressSpaceLimitTests(unittest.TestCase):
             assert done
         """)
 
+    def test_set_limit_from_outside(self):
+        # Python doesn't notice the limit, but must give up the addresses when
+        # it can't free an arena
+        self.check("""
+            def fill():
+                for i in range(len(blocks)):
+                    blocks[i] = bytes(400)
+            def clear():
+                for i in range(len(blocks)):
+                    blocks[i] = None
+            # Under the limit there are no addresses for a new list
+            blocks = [None] * 50_000
+            fill()
+            code = ('import resource, sys;'
+                    'resource.prlimit(int(sys.argv[1]), resource.RLIMIT_AS,'
+                    f'                 ({512 * MiB}, {hard}))')
+            subprocess.run([sys.executable, '-c', code, str(os.getpid())],
+                           check=True)
+            clear()
+            mmap.mmap(-1, 100 * MiB).close()
+            for i in range(3):
+                fill()
+                clear()
+        """)
+
     def test_freed_memory(self):
         # The last block keeps its arena in use
         for order in 'del blocks; set_limit()', 'set_limit(); del blocks':

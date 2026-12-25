@@ -2234,9 +2234,9 @@ arena_region_commit(void *arena)
     return true;
 }
 
-// Gives the memory back, but keeps the addresses. A new mapping does it on all
-// systems, unlike madvise(). It also drops locks and the charge for committed
-// memory.
+// Gives the memory back, but keeps the addresses. Unlike madvise(), a new
+// mapping also drops locks and the charge for committed memory. Some systems
+// (AIX) can refuse to replace a mapping.
 static bool
 arena_region_decommit(void *arena)
 {
@@ -2365,7 +2365,18 @@ arena_region_unmap_free(struct _obmalloc_region *region)
 }
 
 // Gives up all addresses without an arena, for good. The arenas stay valid, but
-// only the radix tree knows them from now on.
+// address_in_range() must ask the radix tree from now on.
+static void
+arena_region_release(OMState *state, struct _obmalloc_region *region)
+{
+    // Before unmapping: the addresses may be reused at once. This single store
+    // is all that a child needs to see if another thread forks now.
+    _Py_atomic_store_uint8_release(
+        &state->usage.region_map[ARENA_REGION_MAP_INDEX(region->base)],
+        ARENA_REGION_RELEASED);
+    arena_region_unmap_free(region);
+}
+
 static void
 arena_regions_release(OMState *state)
 {
@@ -2374,12 +2385,7 @@ arena_regions_release(OMState *state)
          region = region->next)
     {
         if (arena_region_is_active(state, region)) {
-            // Before unmapping: the addresses may be reused at once. This single
-            // store is all that a child needs to see if another thread forks now.
-            _Py_atomic_store_uint8_release(
-                &state->usage.region_map[ARENA_REGION_MAP_INDEX(region->base)],
-                ARENA_REGION_RELEASED);
-            arena_region_unmap_free(region);
+            arena_region_release(state, region);
         }
     }
     PyMutex_Unlock(&state->regions.mutex);
@@ -2512,15 +2518,26 @@ arena_region_free(OMState *state, struct _obmalloc_region *region,
         return;
     }
     bool freed;
-#ifndef MS_WINDOWS
+#ifdef MS_WINDOWS
+    freed = arena_region_decommit(arena);
+#else
     if (!arena_region_is_active(state, region)) {
         freed = munmap(arena, ARENA_SIZE) == 0;
     }
-    else
-#endif
-    {
+    else {
         freed = arena_region_decommit(arena);
+        if (!freed) {
+            // The failed mmap() may have unmapped the arena, and its addresses
+            // may belong to somebody else already. So don't touch them, but
+            // give up the region. It also helps if the reserved addresses
+            // exceed a limit that was set from outside: no arena could be
+            // freed otherwise.
+            arena_region_release(state, region);
+            state->regions.failed = true;
+            freed = true;
+        }
     }
+#endif
     if (freed) {
         region->used[slot / 64] &= ~((uint64_t)1 << slot % 64);
         region->nused--;
