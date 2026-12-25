@@ -663,11 +663,12 @@ typedef struct arena_map_top {
 } arena_map_top_t;
 #endif
 
-/* Address range reserved for the arenas of an obmalloc state.  While all arenas
- * are in it, a range check tells whether pymalloc owns an address.
+/* Address ranges reserved for the arenas of an obmalloc state.  A region is
+ * aligned to its size and contains only arenas.  So, while all arenas are in
+ * regions, a flat table tells whether pymalloc owns an address.
  *
- * The radix tree tracks all arenas, also those in the region.  It is needed for
- * arenas outside of the region, and after the region was released: from then on
+ * The radix tree tracks all arenas, also those in regions.  It is needed for
+ * arenas outside of regions, and after a region was released: from then on
  * the addresses between its arenas may belong to somebody else.
  *
  * Not for 32-bit systems, including WebAssembly: they have no addresses to spare.
@@ -675,26 +676,34 @@ typedef struct arena_map_top {
 #if defined(WITH_PYMALLOC) && WITH_PYMALLOC_RADIX_TREE && SIZEOF_VOID_P > 4 \
     && (defined(MS_WINDOWS) || defined(HAVE_MMAP)) && !defined(__CYGWIN__)
 #  define USE_ARENA_REGION
-/* Sizes in MiB, can be set with compiler flags: for the main state and for each
- * interpreter with its own one */
 #  ifdef __APPLE__
 #    include <TargetConditionals.h>
 #  endif
-#  ifndef ARENA_REGION_MIB
-#    if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+/* log2 of the region size, can be set with compiler flags */
+#  ifndef ARENA_REGION_BITS
+#    if defined(__ANDROID__) \
+        || (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
 /* Apps have less address space, and Python shares it with the rest of the app */
-#      define ARENA_REGION_MIB 256
+#      define ARENA_REGION_BITS 28                      /* 256 MiB */
 #    else
-#      define ARENA_REGION_MIB 1024
+#      define ARENA_REGION_BITS 30                      /* 1 GiB */
 #    endif
 #  endif
-#  ifndef ARENA_REGION_ISOLATED_MIB
-#    define ARENA_REGION_ISOLATED_MIB 64
-#  endif
-#  define ARENA_REGION_SLOTS(MIB) (((size_t)(MIB) << 20) >> ARENA_BITS)
-#  define ARENA_REGION_MAX_SLOTS \
-    ARENA_REGION_SLOTS((ARENA_REGION_MIB) > (ARENA_REGION_ISOLATED_MIB) \
-                       ? (ARENA_REGION_MIB) : (ARENA_REGION_ISOLATED_MIB))
+#  define ARENA_REGION_SIZE ((uintptr_t)1 << ARENA_REGION_BITS)
+#  define ARENA_REGION_SLOTS ((size_t)1 << (ARENA_REGION_BITS - ARENA_BITS))
+/* The table ignores higher bits.  Only a pointer tag may be there: systems with
+ * more address bits use them only for mappings that ask for it.
+ */
+#  define ARENA_REGION_ADDRESS_BITS 48
+#  define ARENA_REGION_MAP_LENGTH \
+    ((size_t)1 << (ARENA_REGION_ADDRESS_BITS - ARENA_REGION_BITS))
+#  define ARENA_REGION_MAP_INDEX(p) \
+    ((AS_UINT(p) >> ARENA_REGION_BITS) & (ARENA_REGION_MAP_LENGTH - 1))
+
+/* Values in the table */
+#  define ARENA_REGION_NONE 0
+#  define ARENA_REGION_ACTIVE 1
+#  define ARENA_REGION_RELEASED 2       /* ask the radix tree */
 #endif
 
 #ifdef USE_ARENA_REGION
@@ -703,31 +712,38 @@ typedef struct arena_map_top {
 PyAPI_FUNC(void) _PyMem_ReleaseArenaRegions(void);
 #endif
 extern void _PyMem_ArenaRegionsAfterFork(void);
-extern void _PyMem_FiniArenaRegion(PyInterpreterState *interp);
+extern void _PyMem_FiniArenaRegions(PyInterpreterState *interp);
 
 struct _obmalloc_region {
+    struct _obmalloc_region *next;
+    uintptr_t base;
+    uintptr_t start, end;       // of the reserved addresses, for alignment
+    // Slots with an arena. Changed only with the GIL and the mutex.
+    size_t nused;
+    uint64_t used[(ARENA_REGION_SLOTS + 63) / 64];
+};
+
+struct _obmalloc_regions {
     // The state's GIL is not enough: interpreters with their own GIL may release
-    // the region. They are the only ones to compete for the mutex with the
+    // the regions. They are the only ones to compete for the mutex with the
     // GIL's owner, who must not wait for it: after fork() in another thread,
     // nobody unlocks it before _PyMem_ArenaRegionsAfterFork().
     PyMutex mutex;
-    bool reserved;              // whether reserving was tried
+    bool linked;                // whether the state is in the list of states
+    bool failed;                // don't try to reserve another region
     struct _obmalloc_state *next;
-    uintptr_t start, end;       // of the reserved addresses
-    size_t slots;               // number of arenas that fit, 0 without a region
-    size_t first_word;          // no free slot in the words before it
-    // Slots with an arena. Changed only with the GIL and the mutex.
-    uint64_t used[(ARENA_REGION_MAX_SLOTS + 63) / 64];
+    struct _obmalloc_region *head;
 };
 #endif
 
 struct _obmalloc_usage {
 #ifdef USE_ARENA_REGION
-    uintptr_t region_base;
-    /* 0 if there is no region or it was released */
-    uintptr_t region_size;
-    /* number of arenas outside of the region */
+    /* number of arenas outside of regions */
     size_t other_arenas;
+    /* Indexed by the high bits of an address.  Like for the root of the radix
+     * tree below, only the used pages need memory.
+     */
+    uint8_t region_map[ARENA_REGION_MAP_LENGTH];
 #endif
     /* The root of radix tree.  Note that by initializing like this, the memory
      * should be in the BSS.  The OS will only memory map pages as the MAP_MID
@@ -758,7 +774,7 @@ struct _obmalloc_state {
     struct _obmalloc_usage usage;
 #endif
 #ifdef USE_ARENA_REGION
-    struct _obmalloc_region region;
+    struct _obmalloc_regions regions;
 #endif
 };
 

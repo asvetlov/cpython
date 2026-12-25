@@ -312,6 +312,21 @@ class AddressSpaceLimitTests(unittest.TestCase):
                     assert last == bytes(400)
                 """)
 
+    @support.bigmemtest(size=3_000_000, memuse=480, dry_run=False)
+    def test_several_regions(self, size):
+        # Python reserves more addresses when the first ones are used up
+        self.check(f"""
+            fill = lambda n: [bytes([i % 251]) * 400 for i in range(n)]
+            blocks = fill({size})
+            resource.setrlimit(resource.RLIMIT_AS, (2048 * MiB, hard))
+            mmap.mmap(-1, 256 * MiB).close()
+            assert all(b[0] == b[-1] == i % 251 for i, b in enumerate(blocks))
+            del blocks[::2]
+            blocks += fill({size} // 4)
+            del blocks
+            mmap.mmap(-1, 1536 * MiB).close()
+        """)
+
     def test_inherited_limit(self):
         self.check("""
             resource.setrlimit(resource.RLIMIT_AS, (1536 * MiB, hard))

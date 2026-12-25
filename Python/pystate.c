@@ -580,7 +580,7 @@ free_interpreter(PyInterpreterState *interp)
         if (_PyMem_obmalloc_state_on_heap(interp)) {
             // interpreter has its own obmalloc state, free it
 #ifdef USE_ARENA_REGION
-            _PyMem_FiniArenaRegion(interp);
+            _PyMem_FiniArenaRegions(interp);
 #endif
             PyMem_RawFree(interp->obmalloc);
             interp->obmalloc = NULL;
