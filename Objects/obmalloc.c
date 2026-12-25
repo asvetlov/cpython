@@ -2371,7 +2371,9 @@ arena_region_is_active(OMState *state, struct _obmalloc_region *region)
 static inline bool
 arena_region_slot_is_used(struct _obmalloc_region *region, size_t slot)
 {
-    return region->used[slot / 64] >> slot % 64 & 1;
+    // Atomic for arena_region_find(), which has no mutex
+    uint64_t used = _Py_atomic_load_uint64_relaxed(&region->used[slot / 64]);
+    return used >> slot % 64 & 1;
 }
 
 // Unmaps all addresses without an arena
@@ -2415,18 +2417,60 @@ arena_region_release(OMState *state, struct _obmalloc_region *region)
     arena_region_unmap_free(region);
 }
 
+static bool
+arena_region_has_pending(struct _obmalloc_region *region)
+{
+    for (size_t i = 0; i < Py_ARRAY_LENGTH(region->pending); i++) {
+        if (_Py_atomic_load_uint64(&region->pending[i]) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The region must be released already
+static void
+arena_region_free_pending(struct _obmalloc_region *region)
+{
+#ifndef MS_WINDOWS
+    for (size_t slot = 0; slot < ARENA_REGION_SLOTS; slot++) {
+        uint64_t bit = (uint64_t)1 << slot % 64;
+        if (_Py_atomic_load_uint64(&region->pending[slot / 64]) & bit) {
+            // Before unmapping: the interpreter may get the addresses again,
+            // for an arena outside of the region
+            _Py_atomic_and_uint64(&region->used[slot / 64], ~bit);
+            _Py_atomic_and_uint64(&region->pending[slot / 64], ~bit);
+            region->nused--;
+            (void)munmap((void *)(region->base + (slot << ARENA_BITS)),
+                         ARENA_SIZE);
+        }
+    }
+#endif
+}
+
 static void
 arena_regions_release(OMState *state)
 {
-    PyMutex_LockFlags(&state->regions.mutex, _Py_LOCK_DONT_DETACH);
-    for (struct _obmalloc_region *region = state->regions.head; region != NULL;
-         region = region->next)
-    {
-        if (arena_region_is_active(state, region)) {
-            arena_region_release(state, region);
+    bool pending;
+    do {
+        PyMutex_LockFlags(&state->regions.mutex, _Py_LOCK_DONT_DETACH);
+        for (struct _obmalloc_region *region = state->regions.head;
+             region != NULL; region = region->next)
+        {
+            if (arena_region_is_active(state, region)) {
+                arena_region_release(state, region);
+            }
+            arena_region_free_pending(region);
         }
-    }
-    PyMutex_Unlock(&state->regions.mutex);
+        PyMutex_Unlock(&state->regions.mutex);
+        // The interpreter could free arenas until the mutex was unlocked
+        pending = false;
+        for (struct _obmalloc_region *region = state->regions.head;
+             region != NULL; region = region->next)
+        {
+            pending |= arena_region_has_pending(region);
+        }
+    } while (pending);
 }
 
 #ifndef MS_WINDOWS
@@ -2554,9 +2598,15 @@ arena_region_free(OMState *state, struct _obmalloc_region *region,
     size_t slot = (address - region->base) >> ARENA_BITS;
     int saved_errno = errno;
     if (!PyMutex_LockFast(&state->regions.mutex)) {
-        // It is being released. Rare enough to give up the addresses: the slot
-        // stays used and mapped, so that nobody can get them.
+        // It is being released. Leave the arena to the thread that does it. Try
+        // again after that, because the thread may have just finished.
         arena_region_discard(arena);
+        _Py_atomic_or_uint64(&region->pending[slot / 64],
+                             (uint64_t)1 << slot % 64);
+        if (PyMutex_LockFast(&state->regions.mutex)) {
+            arena_region_free_pending(region);
+            PyMutex_Unlock(&state->regions.mutex);
+        }
         errno = saved_errno;
         return;
     }
@@ -2586,7 +2636,7 @@ arena_region_free(OMState *state, struct _obmalloc_region *region,
         region->nused--;
     }
     else {
-        // Keep the slot, see above
+        // The slot stays used and mapped, so that nobody can get the addresses
         arena_region_discard(arena);
     }
     PyMutex_Unlock(&state->regions.mutex);

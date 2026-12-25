@@ -723,9 +723,11 @@ struct _obmalloc_region {
     struct _obmalloc_region *next;
     uintptr_t base;
     uintptr_t start, end;       // of the reserved addresses, for alignment
-    // Slots with an arena. Changed only with the GIL and the mutex.
+    // Slots with an arena. Changed only with the mutex.
     size_t nused;
     uint64_t used[(ARENA_REGION_SLOTS + 63) / 64];
+    // Slots whose arena was freed while another thread had the mutex
+    uint64_t pending[(ARENA_REGION_SLOTS + 63) / 64];
 };
 
 struct _obmalloc_regions {
