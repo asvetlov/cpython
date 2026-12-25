@@ -198,18 +198,32 @@ class PyMallocArenaTests(unittest.TestCase):
             import ctypes, mmap
             mlock = ctypes.CDLL(None).mlock
             mlock.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+            def locked_size():
+                try:
+                    with open('/proc/self/status') as f:
+                        for line in f:
+                            if line.startswith('VmLck:'):
+                                return int(line.split()[1])
+                except OSError:
+                    pass
+                return 0
             blocks = [bytes(400) for i in range(50_000)]
             # Lock pages in all arenas: any of them may stay in use
             locked = 0
             for block in blocks[::1000]:
                 page = id(block) & -mmap.PAGESIZE
                 locked += mlock(page, mmap.PAGESIZE) == 0
+            before = locked_size()
             del block, blocks
-            print(locked)
+            print(locked, before, locked_size())
         ''')
         rc, out, err = assert_python_ok('-c', code, PYTHONMALLOC='pymalloc')
-        if int(out) == 0:
+        locked, before, after = map(int, out.split())
+        if locked == 0:
             self.skipTest('mlock() is not permitted')
+        if before != 0:
+            # Python doesn't report a failure, but the pages stay locked
+            self.assertLess(after, before / 2)
 
     @unittest.skipUnless(sys.platform == 'linux', 'needs /proc/self/statm')
     @unittest.skipIf(support.check_sanitizer(address=True, memory=True, thread=True),
