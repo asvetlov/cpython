@@ -691,8 +691,9 @@ typedef struct arena_map_top {
 #  endif
 #  define ARENA_REGION_SIZE ((uintptr_t)1 << ARENA_REGION_BITS)
 #  define ARENA_REGION_SLOTS ((size_t)1 << (ARENA_REGION_BITS - ARENA_BITS))
-/* The table ignores higher bits.  Only a pointer tag may be there: systems with
- * more address bits use them only for mappings that ask for it.
+/* The table ignores higher bits, which may hold a pointer tag.  Some systems
+ * (AIX, Linux on SPARC64) map memory at such addresses.  They get no regions,
+ * because a region could share an entry in the table with other memory.
  */
 #  define ARENA_REGION_ADDRESS_BITS 48
 #  define ARENA_REGION_MAP_LENGTH \

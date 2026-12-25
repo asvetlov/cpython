@@ -2279,6 +2279,14 @@ arena_region_reserve(OMState *state)
     region->start = (uintptr_t)mem;
     region->end = (uintptr_t)mem + size;
     region->base = _Py_SIZE_ROUND_UP((uintptr_t)mem, ARENA_REGION_SIZE);
+#ifndef MS_WINDOWS
+    if (region->base >> ARENA_REGION_ADDRESS_BITS != 0) {
+        // The table can't tell it from other addresses
+        (void)munmap(mem, size);
+        PyMem_RawFree(region);
+        return NULL;
+    }
+#endif
 
     // Append it, so that older regions are filled first
     struct _obmalloc_region **p = &state->regions.head;
