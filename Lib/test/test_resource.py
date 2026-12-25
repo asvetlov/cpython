@@ -264,7 +264,10 @@ class AddressSpaceLimitTests(unittest.TestCase):
                 thread.start()
                 thread.join()
         """) + textwrap.dedent(code)
-        script_helper.assert_python_ok('-c', code, PYTHONMALLOC='pymalloc')
+        # In other locales glibc can map an archive of more than 200 MiB, which
+        # counts against the limit
+        script_helper.assert_python_ok('-c', code, PYTHONMALLOC='pymalloc',
+                                       LC_ALL='C')
 
     def test_set_limit(self):
         for call in (
