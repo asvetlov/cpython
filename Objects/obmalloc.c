@@ -2158,8 +2158,6 @@ arena_map_is_used(OMState *state, pymem_block *p)
 #  include <sys/resource.h>       // getrlimit()
 #endif
 
-#define region_states (_PyRuntime.obmalloc.region_states)
-
 #ifdef MS_WINDOWS
 static void *
 arena_region_map(size_t size)
@@ -2255,7 +2253,7 @@ arena_region_reserve(OMState *state)
 {
     // Whoever sets it locks the mutex of each state afterwards, so a region
     // that is reserved now can't be missed
-    if (_Py_atomic_load_int(&region_states.released)) {
+    if (_Py_atomic_load_int(&_PyRuntime.obmalloc.region_states.released)) {
         return NULL;
     }
 #ifdef RLIMIT_AS
@@ -2305,11 +2303,13 @@ static void
 arena_regions_link(OMState *state)
 {
     state->regions.linked = true;
-    PyMutex_LockFlags(&region_states.mutex, _Py_LOCK_DONT_DETACH);
-    state->regions.next = region_states.head;
+    PyMutex_LockFlags(&_PyRuntime.obmalloc.region_states.mutex,
+                      _Py_LOCK_DONT_DETACH);
+    state->regions.next = _PyRuntime.obmalloc.region_states.head;
     // The list must be valid in a child if another thread forks now
-    _Py_atomic_store_ptr_release(&region_states.head, state);
-    PyMutex_Unlock(&region_states.mutex);
+    _Py_atomic_store_ptr_release(&_PyRuntime.obmalloc.region_states.head,
+                                 state);
+    PyMutex_Unlock(&_PyRuntime.obmalloc.region_states.mutex);
 }
 
 #ifdef HAVE_FORK
@@ -2318,8 +2318,9 @@ arena_regions_link(OMState *state)
 void
 _PyMem_ArenaRegionsAfterFork(void)
 {
-    _PyMutex_at_fork_reinit(&region_states.mutex);
-    for (OMState *state = region_states.head; state != NULL;
+    _PyMutex_at_fork_reinit(&_PyRuntime.obmalloc.region_states.mutex);
+    for (OMState *state = _PyRuntime.obmalloc.region_states.head;
+         state != NULL;
          state = state->regions.next)
     {
         _PyMutex_at_fork_reinit(&state->regions.mutex);
@@ -2398,14 +2399,16 @@ arena_regions_release(OMState *state)
 void
 _PyMem_ReleaseArenaRegions(void)
 {
-    PyMutex_LockFlags(&region_states.mutex, _Py_LOCK_DONT_DETACH);
-    _Py_atomic_store_int(&region_states.released, 1);
-    for (OMState *state = region_states.head; state != NULL;
+    PyMutex_LockFlags(&_PyRuntime.obmalloc.region_states.mutex,
+                      _Py_LOCK_DONT_DETACH);
+    _Py_atomic_store_int(&_PyRuntime.obmalloc.region_states.released, 1);
+    for (OMState *state = _PyRuntime.obmalloc.region_states.head;
+         state != NULL;
          state = state->regions.next)
     {
         arena_regions_release(state);
     }
-    PyMutex_Unlock(&region_states.mutex);
+    PyMutex_Unlock(&_PyRuntime.obmalloc.region_states.mutex);
 }
 #endif
 
@@ -2415,15 +2418,16 @@ void
 _PyMem_FiniArenaRegions(PyInterpreterState *interp)
 {
     OMState *state = interp->obmalloc;
-    PyMutex_LockFlags(&region_states.mutex, _Py_LOCK_DONT_DETACH);
-    OMState **p = &region_states.head;
+    PyMutex_LockFlags(&_PyRuntime.obmalloc.region_states.mutex,
+                      _Py_LOCK_DONT_DETACH);
+    OMState **p = &_PyRuntime.obmalloc.region_states.head;
     while (*p != NULL && *p != state) {
         p = &(*p)->regions.next;
     }
     if (*p != NULL) {
         _Py_atomic_store_ptr_release(p, state->regions.next);
     }
-    PyMutex_Unlock(&region_states.mutex);
+    PyMutex_Unlock(&_PyRuntime.obmalloc.region_states.mutex);
     arena_regions_release(state);
     while (state->regions.head != NULL) {
         struct _obmalloc_region *region = state->regions.head;
