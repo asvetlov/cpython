@@ -3,6 +3,7 @@
 #include "Python.h"
 #include "pycore_cell.h"          // PyCell_GetRef()
 #include "pycore_object.h"
+#include "pycore_object_alloc.h"  // _PyObject_GC_DelKnown()
 
 #include "clinic/cellobject.c.h"
 
@@ -78,7 +79,7 @@ cell_dealloc(PyObject *self)
     PyCellObject *op = _PyCell_CAST(self);
     _PyObject_GC_UNTRACK(op);
     Py_XDECREF(op->ob_ref);
-    PyObject_GC_Del(op);
+    _PyObject_GC_DelKnown(op, sizeof(PyCellObject));
 }
 
 static PyObject *

@@ -24,6 +24,7 @@
 #include "pycore_memoryobject.h"  // _PyManagedBuffer_Type
 #include "pycore_namespace.h"     // _PyNamespace_Type
 #include "pycore_object.h"        // export _Py_SwappedOp
+#include "pycore_object_alloc.h"  // _PyObject_MallocSized()
 #include "pycore_optimizer.h"     // _PyUOpExecutor_Type
 #include "pycore_pyerrors.h"      // _PyErr_Occurred()
 #include "pycore_pymem.h"         // _PyMem_IsPtrFreed()
@@ -559,7 +560,10 @@ PyObject_InitVar(PyVarObject *op, PyTypeObject *tp, Py_ssize_t size)
 PyObject *
 _PyObject_New(PyTypeObject *tp)
 {
-    PyObject *op = (PyObject *) PyObject_Malloc(_PyObject_SIZE(tp));
+    const size_t size = _PyObject_AllocSize(tp, _PyObject_SIZE(tp));
+    int sized = _PyType_FreesSized(tp);
+    PyObject *op = sized ? _PyObject_MallocSized(tp, size)
+                         : PyObject_Malloc(size);
     if (op == NULL) {
         return PyErr_NoMemory();
     }
@@ -572,12 +576,23 @@ _PyObject_NewVar(PyTypeObject *tp, Py_ssize_t nitems)
 {
     PyVarObject *op;
     const size_t size = _PyObject_VAR_SIZE(tp, nitems);
-    op = (PyVarObject *) PyObject_Malloc(size);
+    int sized = _PyType_FreesSized(tp);
+    op = sized ? _PyObject_MallocSized(tp, size) : PyObject_Malloc(size);
     if (op == NULL) {
         return (PyVarObject *)PyErr_NoMemory();
     }
     _PyObject_InitVar(op, tp, nitems);
     return op;
+}
+
+void
+_PyObject_FreeNonGC(void *op)
+{
+    // Like PyObject_Free(), which it replaces
+    if (op == NULL) {
+        return;
+    }
+    _PyObject_FreeSized(op);
 }
 
 void
@@ -919,6 +934,7 @@ clear_freelist(struct _Py_freelist *freelist, int is_finalization,
     }
 }
 
+#ifndef _Py_SIZED_FREELISTS
 static void
 free_object(void *obj)
 {
@@ -927,12 +943,160 @@ free_object(void *obj)
     tp->tp_free(op);
     Py_DECREF(tp);
 }
+#else
+// Frees one block of a non-empty list
+static void
+free_sized_block(struct _Py_sized_freelist *sfl)
+{
+    void **link = (void **)sfl->freelist;
+    assert(link != NULL);
+    sfl->freelist = *link;
+    sfl->room++;
+    PyObject_Free(link - _Py_SIZED_LINK_WORD);
+}
+
+static void
+clear_sized_freelist(struct _Py_sized_freelist *sfl, int is_finalization)
+{
+    while (sfl->freelist != NULL) {
+        free_sized_block(sfl);
+    }
+    assert(sfl->room == sfl->limit || sfl->room < 0);
+    if (is_finalization) {
+        sfl->room = -1;
+    }
+}
+
+// Clears the size class freelists and makes them reject blocks. Returns 0 if
+// they are disabled already (finalization).
+int
+_PyObject_DisableSizedFreeLists(struct _Py_freelists *freelists)
+{
+    if (freelists->sized[0].room < 0) {
+        return 0;
+    }
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        clear_sized_freelist(&freelists->sized[i], 1);
+    }
+    return 1;
+}
+
+void
+_PyObject_EnableSizedFreeLists(struct _Py_freelists *freelists)
+{
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        struct _Py_sized_freelist *sfl = &freelists->sized[i];
+        assert(sfl->freelist == NULL);
+        sfl->room = sfl->limit;
+    }
+}
+
+// Bounds of the bytes one class may keep, and of the total
+#define SIZED_MIN_BYTES (Py_sized_MAXFREELIST_BYTES / 8)
+#define SIZED_MAX_BYTES (Py_sized_MAXFREELIST_BYTES * 8)
+#define SIZED_TOTAL_BYTES \
+    ((size_t)Py_sized_MAXFREELIST_BYTES * Py_SIZED_FREELIST_CLASSES)
+
+void
+_PyObject_InitSizedFreeLists(struct _Py_freelists *freelists)
+{
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        struct _Py_sized_freelist *sfl = &freelists->sized[i];
+        sfl->limit = (uint32_t)(Py_sized_MAXFREELIST_BYTES
+                                / _Py_SIZE_CLASS_BYTES(i));
+        sfl->room = sfl->limit;
+        sfl->overflows = sfl->underflows = sfl->quiet = 0;
+        sfl->gc_pending = 0;
+    }
+}
+
+static void
+set_sized_limit(struct _Py_sized_freelist *sfl, uint32_t limit)
+{
+    sfl->room += (Py_ssize_t)limit - (Py_ssize_t)sfl->limit;
+    sfl->limit = limit;
+    while (sfl->room < 0) {
+        free_sized_block(sfl);
+    }
+}
+
+// Called at each collection. Moves bytes to classes whose blocks were freed
+// while full and allocated again while empty, and takes them from classes
+// that never ran empty or whose bursts no affordable limit would absorb.
+// Limits stay put unless the allocator is pymalloc, so that tracing sees the
+// freelists keep a steady amount of memory.
+void
+_PyObject_AdaptSizedFreeLists(struct _Py_freelists *freelists)
+{
+    if (freelists->sized[0].room < 0) {
+        return;
+    }
+    if (_PyRuntime.allocators.obj_not_pymalloc) {
+        for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+            freelists->sized[i].overflows = freelists->sized[i].underflows = 0;
+            freelists->sized[i].gc_pending = 0;
+        }
+        return;
+    }
+    size_t total = 0;
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        total += freelists->sized[i].limit * _Py_SIZE_CLASS_BYTES(i);
+    }
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        struct _Py_sized_freelist *sfl = &freelists->sized[i];
+        size_t bytes = _Py_SIZE_CLASS_BYTES(i);
+        uint64_t lo = Py_MAX(SIZED_MIN_BYTES / bytes, (size_t)1);
+        uint64_t hi = SIZED_MAX_BYTES / bytes;
+        uint64_t limit = sfl->limit;
+        uint64_t over = sfl->overflows, under = sfl->underflows;
+        sfl->overflows = sfl->underflows = 0;
+        // The collection resets the generation 0 count
+        sfl->gc_pending = 0;
+        if (over > 16 * limit && under > 16 * limit) {
+            sfl->quiet = 0;
+            if (limit > lo) {
+                total -= (limit - lo) * bytes;
+                set_sized_limit(sfl, (uint32_t)lo);
+            }
+        }
+        else if (Py_MIN(over, under) * 8 > limit && limit < hi) {
+            sfl->quiet = 0;
+            uint64_t new_limit = Py_MIN(2 * limit, hi);
+            if (total + (new_limit - limit) * bytes <= SIZED_TOTAL_BYTES) {
+                total += (new_limit - limit) * bytes;
+                set_sized_limit(sfl, (uint32_t)new_limit);
+            }
+        }
+        else if (under == 0 && sfl->room < (Py_ssize_t)limit) {
+            if (++sfl->quiet >= 3 && limit > lo) {
+                sfl->quiet = 0;
+                uint64_t new_limit = Py_MAX(limit / 2, lo);
+                total -= (limit - new_limit) * bytes;
+                set_sized_limit(sfl, (uint32_t)new_limit);
+            }
+        }
+        else {
+            sfl->quiet = 0;
+        }
+    }
+}
+#endif
 
 void
 _PyObject_ClearFreeLists(struct _Py_freelists *freelists, int is_finalization)
 {
     // In the free-threaded build, freelists are per-PyThreadState and cleared in PyThreadState_Clear()
     // In the default build, freelists are per-interpreter and cleared in finalize_interp_types()
+    if (is_finalization) {
+        // Only clear object stack chunks during finalization. We use object
+        // stacks during GC, so emptying the free-list is counterproductive.
+        clear_freelist(&freelists->object_stack_chunks, 1, PyMem_RawFree);
+    }
+#ifdef _Py_SIZED_FREELISTS
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        clear_sized_freelist(&freelists->sized[i], is_finalization);
+    }
+#else
     clear_freelist(&freelists->floats, is_finalization, free_object);
     clear_freelist(&freelists->complexes, is_finalization, free_object);
     for (Py_ssize_t i = 0; i < PyTuple_MAXSAVESIZE; i++) {
@@ -950,11 +1114,6 @@ _PyObject_ClearFreeLists(struct _Py_freelists *freelists, int is_finalization)
     clear_freelist(&freelists->async_gens, is_finalization, free_object);
     clear_freelist(&freelists->async_gen_asends, is_finalization, free_object);
     clear_freelist(&freelists->futureiters, is_finalization, free_object);
-    if (is_finalization) {
-        // Only clear object stack chunks during finalization. We use object
-        // stacks during GC, so emptying the free-list is counterproductive.
-        clear_freelist(&freelists->object_stack_chunks, 1, PyMem_RawFree);
-    }
     clear_freelist(&freelists->unicode_writers, is_finalization, PyMem_Free);
     clear_freelist(&freelists->bytes_writers, is_finalization, PyMem_Free);
     clear_freelist(&freelists->ints, is_finalization, free_object);
@@ -962,6 +1121,7 @@ _PyObject_ClearFreeLists(struct _Py_freelists *freelists, int is_finalization)
     clear_freelist(&freelists->pycmethodobject, is_finalization, PyObject_GC_Del);
     clear_freelist(&freelists->pymethodobjects, is_finalization, free_object);
     clear_freelist(&freelists->tracebacks, is_finalization, PyObject_GC_Del);
+#endif
 }
 
 /*
@@ -2522,6 +2682,9 @@ PyObject _Py_NotImplementedStruct = _PyObject_HEAD_INIT(&_PyNotImplemented_Type)
 PyStatus
 _PyObject_InitState(PyInterpreterState *interp)
 {
+#ifdef _Py_SIZED_FREELISTS
+    _PyObject_InitSizedFreeLists(&interp->object_state.freelists);
+#endif
 #ifdef Py_TRACE_REFS
     if (refchain_init(interp) < 0) {
         return _PyStatus_NO_MEMORY();
@@ -2781,6 +2944,21 @@ _Py_NewReference(PyObject *op)
 #endif
     new_reference(op);
 }
+
+#ifdef _Py_SIZED_FREELISTS
+Py_NO_INLINE PyObject *
+_PyObject_NewSized(PyTypeObject *tp, size_t size)
+{
+    PyObject *op = _PyObject_MallocFixedMiss(tp, size);
+    if (op == NULL) {
+        return PyErr_NoMemory();
+    }
+    assert(!_PyType_HasFeature(tp, Py_TPFLAGS_HEAPTYPE));
+    Py_SET_TYPE(op, tp);
+    _Py_NewReference(op);
+    return op;
+}
+#endif
 
 void
 _Py_NewReferenceNoTotal(PyObject *op)
@@ -3103,10 +3281,20 @@ Py_ssize_t (*_Py_abstract_hack)(PyObject *) = PyObject_Size;
 void
 _PyObject_DebugTypeStats(FILE *out)
 {
+#ifdef _Py_SIZED_FREELISTS
+    struct _Py_freelists *freelists = _Py_freelists_GET();
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        struct _Py_sized_freelist *sfl = &freelists->sized[i];
+        int blocks = sfl->room < 0 ? 0 : (int)(sfl->limit - sfl->room);
+        _PyDebugAllocatorStats(out, "free block", blocks,
+                               _Py_SIZE_CLASS_BYTES(i));
+    }
+#else
     _PyDict_DebugMallocStats(out);
     _PyFloat_DebugMallocStats(out);
     _PyList_DebugMallocStats(out);
     _PyTuple_DebugMallocStats(out);
+#endif
 }
 
 /* These methods are used to control infinite recursion in repr, str, print,

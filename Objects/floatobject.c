@@ -13,6 +13,7 @@
 #include "pycore_long.h"          // _PyLong_GetOne()
 #include "pycore_modsupport.h"    // _PyArg_NoKwnames()
 #include "pycore_object.h"        // _PyObject_Init(), _PyDebugAllocatorStats()
+#include "pycore_object_alloc.h"  // _PyObject_MallocSized()
 #include "pycore_pymath.h"        // _PY_SHORT_FLOAT_REPR
 #include "pycore_pystate.h"       // _PyInterpreterState_GET()
 #include "pycore_stackref.h"      // PyStackRef_AsPyObjectBorrow()
@@ -125,13 +126,9 @@ PyFloat_GetInfo(void)
 PyObject *
 PyFloat_FromDouble(double fval)
 {
-    PyFloatObject *op = _Py_FREELIST_POP(PyFloatObject, floats);
+    PyFloatObject *op = _Py_FREELIST_NEW(PyFloatObject, floats, &PyFloat_Type);
     if (op == NULL) {
-        op = PyObject_Malloc(sizeof(PyFloatObject));
-        if (!op) {
-            return PyErr_NoMemory();
-        }
-        _PyObject_Init((PyObject*)op, &PyFloat_Type);
+        return NULL;
     }
     op->ob_fval = fval;
     return (PyObject *) op;
@@ -231,7 +228,7 @@ void
 _PyFloat_ExactDealloc(PyObject *obj)
 {
     assert(PyFloat_CheckExact(obj));
-    _Py_FREELIST_FREE(floats, obj, PyObject_Free);
+    _Py_FREELIST_DEL(PyFloatObject, floats, obj);
 }
 
 static void
@@ -1864,6 +1861,7 @@ _PyFloat_FiniType(PyInterpreterState *interp)
     _PyStructSequence_FiniBuiltin(interp, &FloatInfoType);
 }
 
+#ifndef _Py_SIZED_FREELISTS
 /* Print summary info about the state of the optimized allocator */
 void
 _PyFloat_DebugMallocStats(FILE *out)
@@ -1873,6 +1871,7 @@ _PyFloat_DebugMallocStats(FILE *out)
                            _Py_FREELIST_SIZE(floats),
                            sizeof(PyFloatObject));
 }
+#endif
 
 
 /*----------------------------------------------------------------------------

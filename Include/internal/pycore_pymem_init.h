@@ -47,6 +47,7 @@ extern void _PyObject_Free(void *, void *);
 extern void* _PyObject_Realloc(void *, void *, size_t);
 #  define PYOBJ_ALLOC {NULL, _PyObject_Malloc, _PyObject_Calloc, _PyObject_Realloc, _PyObject_Free}
 #  define PYMEM_ALLOC PYOBJ_ALLOC
+#  define _PYOBJ_ALLOC_IS_PYMALLOC 1
 #else
 # define PYOBJ_ALLOC PYRAW_ALLOC
 # define PYMEM_ALLOC PYOBJ_ALLOC
@@ -81,6 +82,7 @@ extern void _PyMem_ArenaFree(void *, void *, size_t);
         PYDBGOBJ_ALLOC(runtime), \
     }
 # define _pymem_is_debug_enabled_INIT 1
+# define _pymem_obj_not_pymalloc_INIT 1
 #else
 # define _pymem_allocators_standard_INIT(runtime) \
     { \
@@ -89,6 +91,11 @@ extern void _PyMem_ArenaFree(void *, void *, size_t);
         PYOBJ_ALLOC, \
     }
 # define _pymem_is_debug_enabled_INIT 0
+# ifdef _PYOBJ_ALLOC_IS_PYMALLOC
+#  define _pymem_obj_not_pymalloc_INIT 0
+# else
+#  define _pymem_obj_not_pymalloc_INIT 1
+# endif
 #endif
 
 #define _pymem_allocators_debug_INIT \

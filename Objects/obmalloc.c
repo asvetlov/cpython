@@ -5,6 +5,7 @@
 #include "pycore_interp.h"        // _PyInterpreterState_HasFeature
 #include "pycore_mmap.h"          // _PyAnnotateMemoryMap()
 #include "pycore_object.h"        // _PyDebugAllocatorStats() definition
+#include "pycore_object_alloc.h"  // _PyObject_MallocMiss()
 #include "pycore_obmalloc.h"
 #include "pycore_obmalloc_init.h"
 #include "pycore_pyerrors.h"      // _Py_FatalErrorFormat()
@@ -1133,7 +1134,15 @@ set_allocator_unlocked(PyMemAllocatorDomain domain, PyMemAllocatorEx *allocator)
     {
     case PYMEM_DOMAIN_RAW: _PyMem_Raw = *allocator; break;
     case PYMEM_DOMAIN_MEM: _PyMem = *allocator; break;
-    case PYMEM_DOMAIN_OBJ: _PyObject = *allocator; break;
+    case PYMEM_DOMAIN_OBJ:
+        _PyObject = *allocator;
+#ifdef WITH_PYMALLOC
+        _PyRuntime.allocators.obj_not_pymalloc =
+            !pymemallocator_eq(allocator, &(PyMemAllocatorEx)PYMALLOC_ALLOC);
+#else
+        _PyRuntime.allocators.obj_not_pymalloc = 1;
+#endif
+        break;
     /* ignore unknown domain */
     }
 }
@@ -2541,8 +2550,20 @@ pymalloc_alloc(OMState *state, void *Py_UNUSED(ctx), size_t nbytes)
 }
 
 
-void *
-_PyObject_Malloc(void *ctx, size_t nbytes)
+// Size to request for a block that pymalloc can't serve. A small one must still
+// be a whole size class: the size class freelists reuse it as one.
+static inline size_t
+raw_block_size(size_t nbytes)
+{
+    if (nbytes <= SMALL_REQUEST_THRESHOLD) {
+        return _Py_SIZE_ROUND_UP(nbytes, ALIGNMENT);
+    }
+    return nbytes;
+}
+
+// Shared by _PyObject_Malloc() and _PyObject_MallocMiss()
+static inline Py_ALWAYS_INLINE void *
+object_malloc(void *ctx, size_t nbytes)
 {
     OMState *state = get_state();
     void* ptr = pymalloc_alloc(state, ctx, nbytes);
@@ -2550,11 +2571,17 @@ _PyObject_Malloc(void *ctx, size_t nbytes)
         return ptr;
     }
 
-    ptr = PyMem_RawMalloc(nbytes);
+    ptr = PyMem_RawMalloc(raw_block_size(nbytes));
     if (ptr != NULL) {
         raw_allocated_blocks++;
     }
     return ptr;
+}
+
+void *
+_PyObject_Malloc(void *ctx, size_t nbytes)
+{
+    return object_malloc(ctx, nbytes);
 }
 
 
@@ -2571,7 +2598,7 @@ _PyObject_Calloc(void *ctx, size_t nelem, size_t elsize)
         return ptr;
     }
 
-    ptr = PyMem_RawCalloc(nelem, elsize);
+    ptr = PyMem_RawCalloc(1, raw_block_size(nbytes));
     if (ptr != NULL) {
         raw_allocated_blocks++;
     }
@@ -2823,8 +2850,9 @@ pymalloc_free(OMState *state, void *Py_UNUSED(ctx), void *p)
 }
 
 
-void
-_PyObject_Free(void *ctx, void *p)
+// Shared by _PyObject_Free() and _PyObject_FreeMiss()
+static inline Py_ALWAYS_INLINE void
+object_free(void *ctx, void *p)
 {
     /* PyObject_Free(NULL) has no effect */
     if (p == NULL) {
@@ -2838,6 +2866,107 @@ _PyObject_Free(void *ctx, void *p)
         raw_allocated_blocks--;
     }
 }
+
+void
+_PyObject_Free(void *ctx, void *p)
+{
+    object_free(ctx, p);
+}
+
+#if defined(_Py_SIZED_FREELISTS) && !defined(Py_STATS)
+// The freelist miss paths, called only while the object allocator is
+// pymalloc. PGO sees too few misses to inline pymalloc on its own.
+void *
+_PyObject_MallocMiss(size_t size)
+{
+    assert(!_PyRuntime.allocators.obj_not_pymalloc);
+    if (size - 1 >= SMALL_REQUEST_THRESHOLD) {
+        // Saves pymalloc its size check
+        Py_UNREACHABLE();
+    }
+    _PyObject_SizedSyncGCForSize(size);
+    return object_malloc(NULL, size);
+}
+
+void
+_PyObject_FreeMiss(void *mem)
+{
+    assert(!_PyRuntime.allocators.obj_not_pymalloc);
+    if (mem == NULL) {
+        Py_UNREACHABLE();
+    }
+    object_free(NULL, mem);
+}
+#endif
+
+#ifdef _Py_SIZED_FREELISTS
+static_assert(INDEX2SIZE(0) == Py_SIZED_FREELIST_MINSIZE
+              && SMALL_REQUEST_THRESHOLD == Py_SIZED_FREELIST_MAXSIZE
+              && ALIGNMENT == Py_SIZED_FREELIST_ALIGN,
+              "size classes must match pymalloc's");
+
+// pymalloc's size class index of mem. Sets *found to 0 if it isn't pymalloc's.
+static inline uint
+pooled_size_index(OMState *state, void *mem, int *found)
+{
+#ifdef WITH_VALGRIND
+    if (UNLIKELY(running_on_valgrind > 0)) {
+        *found = 0;
+        return 0;
+    }
+#endif
+    poolp pool = POOL_ADDR(mem);
+    *found = address_in_range(state, mem, pool);
+    return *found ? pool->szidx : 0;
+}
+
+#ifndef NDEBUG
+int
+_PyObject_BlockHasRoom(void *mem, size_t size)
+{
+    int found;
+    uint szidx = pooled_size_index(get_state(), mem, &found);
+    return !found || size <= INDEX2SIZE(szidx);
+}
+#endif
+
+void
+_PyObject_FreePooled(void *mem)
+{
+    assert(!_PyRuntime.allocators.obj_not_pymalloc);
+    int found;
+    uint idx = pooled_size_index(get_state(), mem, &found);
+    assert(idx < Py_SIZED_FREELIST_CLASSES);
+    if (found && _PyObject_SizedPush(&_Py_freelists_GET()->sized[idx], mem)) {
+        return;
+    }
+    OBJECT_STAT_INC(frees);
+    object_free(NULL, mem);
+}
+
+void *
+_PyObject_ReallocPooled(void *mem, size_t size)
+{
+    assert(!_PyRuntime.allocators.obj_not_pymalloc);
+    int found;
+    uint szidx = pooled_size_index(get_state(), mem, &found);
+    if (!found) {
+        return PyObject_Realloc(mem, size);
+    }
+    size_t old_size = INDEX2SIZE(szidx);
+    if (size <= old_size && size > old_size - ALIGNMENT) {
+        // Move even for a small gain: _PyObject_FreeKnown() would take the
+        // block from its class
+        return mem;
+    }
+    void *new_mem = _PyObject_MallocSized(NULL, size);
+    if (new_mem != NULL) {
+        _Py_SizedCopy(new_mem, mem, Py_MIN(old_size, _Py_SIZE_ROUND_UP(size, 8)));
+        _PyObject_FreePooled(mem);
+    }
+    return new_mem;
+}
+#endif
 
 
 /* pymalloc realloc.
@@ -2925,7 +3054,8 @@ _PyObject_Realloc(void *ctx, void *ptr, size_t nbytes)
         return ptr2;
     }
 
-    return PyMem_RawRealloc(ptr, nbytes);
+    // Also reached by a large block that shrinks
+    return PyMem_RawRealloc(ptr, raw_block_size(nbytes));
 }
 
 #else   /* ! WITH_PYMALLOC */

@@ -33,6 +33,8 @@ struct _pymem_allocators {
     int is_debug_enabled;
     int use_hugepages;
     PyObjectArenaAllocator obj_arena;
+    // Set unless the object allocator is pymalloc without hooks
+    int obj_not_pymalloc;
 };
 
 struct pyhash_runtime_state {

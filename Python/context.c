@@ -7,6 +7,7 @@
 #include "pycore_hamt.h"
 #include "pycore_initconfig.h"    // _PyStatus_OK()
 #include "pycore_object.h"
+#include "pycore_object_alloc.h"  // _Py_FREELIST_GC_NEW()
 #include "pycore_pyatomic_ft_wrappers.h" // FT_ATOMIC_LOAD_INT_RELAXED()
 #include "pycore_pyerrors.h"
 #include "pycore_pystate.h"       // _PyThreadState_GET()
@@ -468,12 +469,9 @@ class _contextvars.Context "PyContext *" "&PyContext_Type"
 static inline PyContext *
 _context_alloc(void)
 {
-    PyContext *ctx = _Py_FREELIST_POP(PyContext, contexts);
+    PyContext *ctx = _Py_FREELIST_GC_NEW(PyContext, contexts, &PyContext_Type);
     if (ctx == NULL) {
-        ctx = PyObject_GC_New(PyContext, &PyContext_Type);
-        if (ctx == NULL) {
-            return NULL;
-        }
+        return NULL;
     }
 
     ctx->ctx_vars = NULL;
@@ -586,7 +584,7 @@ context_tp_dealloc(PyObject *self)
     }
     (void)context_tp_clear(self);
 
-    _Py_FREELIST_FREE(contexts, self, Py_TYPE(self)->tp_free);
+    _Py_FREELIST_GC_DEL(PyContext, contexts, self);
 }
 
 static PyObject *

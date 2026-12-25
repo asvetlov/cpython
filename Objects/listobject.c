@@ -11,6 +11,7 @@
 #include "pycore_long.h"          // _PyLong_DigitCount
 #include "pycore_modsupport.h"    // _PyArg_NoKwnames()
 #include "pycore_object.h"        // _PyObject_GC_TRACK(), _PyDebugAllocatorStats()
+#include "pycore_object_alloc.h"  // _Py_FREELIST_GC_NEW()
 #include "pycore_pyatomic_ft_wrappers.h"
 #include "pycore_setobject.h"     // _PySet_NextEntryRef()
 #include "pycore_stackref.h"      // _Py_TryIncrefCompareStackRef()
@@ -53,10 +54,21 @@ list_capacity(PyObject **items)
     _PyListArray *array = _Py_CONTAINER_OF(items, _PyListArray, ob_item);
     return array->allocated;
 }
+#else
+static PyObject **
+list_allocate_items(size_t capacity, bool zeroed)
+{
+    if (capacity > PY_SSIZE_T_MAX / sizeof(PyObject *)) {
+        return NULL;
+    }
+    size_t size = capacity * sizeof(PyObject *);
+    return (PyObject **)(zeroed ? _PyMem_CallocSized(size)
+                                : _PyMem_MallocSized(size));
+}
 #endif
 
 static void
-free_list_items(PyObject** items, bool use_qsbr)
+free_list_items(PyObject** items, Py_ssize_t allocated, bool use_qsbr)
 {
 #ifdef Py_GIL_DISABLED
     _PyListArray *array = _Py_CONTAINER_OF(items, _PyListArray, ob_item);
@@ -68,7 +80,8 @@ free_list_items(PyObject** items, bool use_qsbr)
         PyMem_Free(array);
     }
 #else
-    PyMem_Free(items);
+    assert(allocated >= 0);
+    _PyMem_FreeSized(items, allocated * sizeof(PyObject *));
 #endif
 }
 
@@ -187,13 +200,14 @@ py_list_resize(PyListObject *self, Py_ssize_t newsize)
     self->allocated = new_allocated;
     Py_SET_SIZE(self, newsize);
     if (old_items != NULL) {
-        free_list_items(old_items, _PyObject_GC_IS_SHARED(self));
+        free_list_items(old_items, allocated, _PyObject_GC_IS_SHARED(self));
     }
 #else
     PyObject **items;
     if (new_allocated <= (size_t)PY_SSIZE_T_MAX / sizeof(PyObject *)) {
         target_bytes = new_allocated * sizeof(PyObject *);
-        items = (PyObject **)PyMem_Realloc(self->ob_item, target_bytes);
+        items = (PyObject **)_PyMem_ReallocSized(
+            self->ob_item, allocated * sizeof(PyObject *), target_bytes);
     }
     else {
         // integer overflow
@@ -237,7 +251,7 @@ list_preallocate_exact(PyListObject *self, Py_ssize_t size)
     items = array->ob_item;
     memset(items, 0, size * sizeof(PyObject *));
 #else
-    items = PyMem_New(PyObject*, size);
+    items = list_allocate_items(size, false);
     if (items == NULL) {
         PyErr_NoMemory();
         return -1;
@@ -248,6 +262,7 @@ list_preallocate_exact(PyListObject *self, Py_ssize_t size)
     return 0;
 }
 
+#ifndef _Py_SIZED_FREELISTS
 /* Print summary info about the state of the optimized allocator */
 void
 _PyList_DebugMallocStats(FILE *out)
@@ -257,6 +272,7 @@ _PyList_DebugMallocStats(FILE *out)
                             _Py_FREELIST_SIZE(lists),
                            _PyType_PreHeaderSize(&PyList_Type) + sizeof(PyListObject));
 }
+#endif
 
 // Code shared between list_new_prealloc() and PyList_New().
 // Force inlining to optimize "if (init_and_track)" at build time.
@@ -266,12 +282,9 @@ list_new_impl(Py_ssize_t size, const int init_and_track)
     // The caller is responsible to check the size
     assert(size >= 0);
 
-    PyListObject *op = _Py_FREELIST_POP(PyListObject, lists);
+    PyListObject *op = _Py_FREELIST_GC_NEW(PyListObject, lists, &PyList_Type);
     if (op == NULL) {
-        op = PyObject_GC_New(PyListObject, &PyList_Type);
-        if (op == NULL) {
-            return NULL;
-        }
+        return NULL;
     }
 
     if (init_and_track) {
@@ -299,12 +312,7 @@ list_new_impl(Py_ssize_t size, const int init_and_track)
         }
         op->ob_item = array->ob_item;
 #else
-        if (init_and_track) {
-            op->ob_item = (PyObject **) PyMem_Calloc(size, sizeof(PyObject *));
-        }
-        else {
-            op->ob_item = PyMem_New(PyObject *, size);
-        }
+        op->ob_item = list_allocate_items(size, init_and_track);
         if (op->ob_item == NULL) {
             Py_DECREF(op);
             PyErr_NoMemory();
@@ -639,11 +647,11 @@ list_dealloc(PyObject *self)
         while (--i >= 0) {
             Py_XDECREF(op->ob_item[i]);
         }
-        free_list_items(op->ob_item, false);
+        free_list_items(op->ob_item, op->allocated, false);
         op->ob_item = NULL;
     }
     if (PyList_CheckExact(op)) {
-        _Py_FREELIST_FREE(lists, op, PyObject_GC_Del);
+        _Py_FREELIST_GC_DEL(PyListObject, lists, op);
     }
     else {
         PyObject_GC_Del(op);
@@ -953,6 +961,7 @@ list_clear_impl(PyListObject *a, bool is_resize)
     /* Because XDECREF can recursively invoke operations on
        this list, we make it empty first. */
     Py_ssize_t i = Py_SIZE(a);
+    Py_ssize_t allocated = a->allocated;
     Py_SET_SIZE(a, 0);
     FT_ATOMIC_STORE_PTR_RELEASE(a->ob_item, NULL);
     a->allocated = 0;
@@ -967,7 +976,7 @@ list_clear_impl(PyListObject *a, bool is_resize)
 #else
     bool use_qsbr = false;
 #endif
-    free_list_items(items, use_qsbr);
+    free_list_items(items, allocated, use_qsbr);
     // Note that there is no guarantee that the list is actually empty
     // at this point, because XDECREF may have populated it indirectly again!
 }
@@ -3363,6 +3372,7 @@ fail:
 
 keyfunc_fail:
     final_ob_item = self->ob_item;
+    Py_ssize_t final_allocated = self->allocated;
     i = Py_SIZE(self);
     Py_SET_SIZE(self, saved_ob_size);
     FT_ATOMIC_STORE_PTR_RELEASE(self->ob_item, saved_ob_item);
@@ -3379,7 +3389,7 @@ keyfunc_fail:
 #else
         bool use_qsbr = false;
 #endif
-        free_list_items(final_ob_item, use_qsbr);
+        free_list_items(final_ob_item, final_allocated, use_qsbr);
     }
     return Py_XNewRef(result);
 }
@@ -4220,12 +4230,10 @@ list_iter(PyObject *seq)
         PyErr_BadInternalCall();
         return NULL;
     }
-    _PyListIterObject *it = _Py_FREELIST_POP(_PyListIterObject, list_iters);
+    _PyListIterObject *it = _Py_FREELIST_GC_NEW(_PyListIterObject, list_iters,
+                                                &PyListIter_Type);
     if (it == NULL) {
-        it = PyObject_GC_New(_PyListIterObject, &PyListIter_Type);
-        if (it == NULL) {
-            return NULL;
-        }
+        return NULL;
     }
     it->it_index = 0;
     it->it_seq = (PyListObject *)Py_NewRef(seq);
@@ -4240,7 +4248,7 @@ listiter_dealloc(PyObject *self)
     _PyObject_GC_UNTRACK(it);
     Py_XDECREF(it->it_seq);
     assert(Py_IS_TYPE(self, &PyListIter_Type));
-    _Py_FREELIST_FREE(list_iters, it, PyObject_GC_Del);
+    _Py_FREELIST_GC_DEL(_PyListIterObject, list_iters, it);
 }
 
 static int

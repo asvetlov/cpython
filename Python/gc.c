@@ -5,6 +5,7 @@
 #include "Python.h"
 #include "pycore_ceval.h"         // _Py_set_eval_breaker_bit()
 #include "pycore_dict.h"          // _PyInlineValuesSize()
+#include "pycore_freelist.h"      // _PyObject_DisableSizedFreeLists()
 #include "pycore_genobject.h"     // _PyGen_FinalizerIsNoop()
 #include "pycore_initconfig.h"    // _PyStatus_OK()
 #include "pycore_context.h"
@@ -1506,6 +1507,10 @@ gc_collect_main(PyThreadState *tstate, int generation, _PyGC_Reason reason)
 
     assert(generation >= 0 && generation < NUM_GENERATIONS);
 
+#ifdef _Py_SIZED_FREELISTS
+    _PyObject_AdaptSizedFreeLists(&tstate->interp->object_state.freelists);
+#endif
+
 #ifdef Py_STATS
     {
         PyStats *s = _PyStats_GET();
@@ -1640,7 +1645,24 @@ gc_collect_main(PyThreadState *tstate, int generation, _PyGC_Reason reason)
     * in finalizers to be freed.
     */
     stats.collected += gc_list_size(&final_unreachable);
+#ifdef _Py_SIZED_FREELISTS
+    // A full collection clears the freelists below: don't fill them first
+    struct _Py_freelists *freelists = &tstate->interp->object_state.freelists;
+    int disabled = (generation == NUM_GENERATIONS-1
+                    && _PyObject_DisableSizedFreeLists(freelists));
+#endif
     delete_garbage(tstate, gcstate, &final_unreachable, old);
+#ifdef _Py_SIZED_FREELISTS
+    if (disabled) {
+        _PyObject_EnableSizedFreeLists(freelists);
+    }
+    // Like the generation 0 count, don't go below zero for the freed garbage
+    for (Py_ssize_t i = 0; i < Py_SIZED_FREELIST_CLASSES; i++) {
+        if (freelists->sized[i].gc_pending < 0) {
+            freelists->sized[i].gc_pending = 0;
+        }
+    }
+#endif
 
     /* Collect statistics on uncollectable objects found and print
      * debugging information. */
@@ -2031,6 +2053,26 @@ _Py_ScheduleGC(PyThreadState *tstate)
     }
 }
 
+#ifdef _Py_SIZED_FREELISTS
+Py_NO_INLINE void
+_PyObject_SizedSyncGC(struct _Py_sized_freelist *sfl)
+{
+    PyThreadState *tstate = _PyThreadState_GET();
+    GCState *gcstate = &tstate->interp->gc;
+    int count = gcstate->generations[0].count + sfl->gc_pending;
+    sfl->gc_pending = 0;
+    gcstate->generations[0].count = count > 0 ? count : 0;
+    if (count > gcstate->generations[0].threshold &&
+        gcstate->enabled &&
+        gcstate->generations[0].threshold &&
+        !_Py_atomic_load_int_relaxed(&gcstate->collecting) &&
+        !_PyErr_Occurred(tstate))
+    {
+        _Py_ScheduleGC(tstate);
+    }
+}
+#endif
+
 void
 _PyObject_GC_Link(PyObject *op)
 {
@@ -2071,7 +2113,7 @@ gc_alloc(PyTypeObject *tp, size_t basicsize, size_t presize)
         return _PyErr_NoMemory(tstate);
     }
     size_t size = presize + basicsize;
-    char *mem = _PyObject_MallocWithType(tp, size);
+    char *mem = _PyObject_MallocSized(tp, _PyObject_AllocSize(tp, size));
     if (mem == NULL) {
         return _PyErr_NoMemory(tstate);
     }
@@ -2101,6 +2143,24 @@ _PyObject_GC_New(PyTypeObject *tp)
     }
     return op;
 }
+
+#ifdef _Py_SIZED_FREELISTS
+Py_NO_INLINE PyObject *
+_PyObject_GC_NewSized(PyTypeObject *tp, size_t size)
+{
+    assert(_PyType_PreHeaderSize(tp) == sizeof(PyGC_Head));
+    assert(!_PyType_HasFeature(tp, Py_TPFLAGS_HEAPTYPE));
+    char *mem = _PyObject_MallocFixedMiss(tp, sizeof(PyGC_Head) + size);
+    if (mem == NULL) {
+        return PyErr_NoMemory();
+    }
+    PyObject *op = (PyObject *)(mem + sizeof(PyGC_Head));
+    _PyObject_GC_Link(op);
+    Py_SET_TYPE(op, tp);
+    _Py_NewReference(op);
+    return op;
+}
+#endif
 
 PyVarObject *
 _PyObject_GC_NewVar(PyTypeObject *tp, Py_ssize_t nitems)
@@ -2152,7 +2212,8 @@ _PyObject_GC_Resize(PyVarObject *op, Py_ssize_t nitems)
         return (PyVarObject *)PyErr_NoMemory();
     }
     char *mem = (char *)op - presize;
-    mem = (char *)_PyObject_ReallocWithType(Py_TYPE(op), mem, presize + basicsize);
+    const size_t size = _PyObject_AllocSize(Py_TYPE(op), presize + basicsize);
+    mem = (char *)_PyObject_ReallocWithType(Py_TYPE(op), mem, size);
     if (mem == NULL) {
         return (PyVarObject *)PyErr_NoMemory();
     }
@@ -2161,8 +2222,9 @@ _PyObject_GC_Resize(PyVarObject *op, Py_ssize_t nitems)
     return op;
 }
 
-void
-PyObject_GC_Del(void *op)
+// Returns the size of the pre-header
+static inline size_t
+gc_del_unlink(void *op)
 {
     size_t presize = _PyType_PreHeaderSize(Py_TYPE(op));
     PyGC_Head *g = AS_GC(op);
@@ -2187,8 +2249,35 @@ PyObject_GC_Del(void *op)
     if (gcstate->generations[0].count > 0) {
         gcstate->generations[0].count--;
     }
-    PyObject_Free(((char *)op)-presize);
+    return presize;
 }
+
+void
+PyObject_GC_Del(void *op)
+{
+    size_t presize = gc_del_unlink(op);
+    _PyObject_FreeSized(((char *)op)-presize);
+}
+
+#ifdef _Py_SIZED_FREELISTS
+void
+_PyObject_GC_DelKnown(void *op, size_t size)
+{
+    size_t presize = gc_del_unlink(op);
+    _PyObject_FreeKnown((char *)op - presize, presize + size);
+}
+
+void
+_PyObject_GC_DelOverflow(void *op)
+{
+    char *mem = (char *)op - gc_del_unlink(op);
+    if (_PyRuntime.allocators.obj_not_pymalloc) {
+        PyObject_Free(mem);
+        return;
+    }
+    _PyObject_FreeMiss(mem);
+}
+#endif
 
 int
 PyObject_GC_IsTracked(PyObject* obj)

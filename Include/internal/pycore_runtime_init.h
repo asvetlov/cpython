@@ -44,6 +44,7 @@ extern PyTypeObject _PyExc_MemoryError;
             .debug = _pymem_allocators_debug_INIT, \
             .obj_arena = _pymem_allocators_obj_arena_INIT, \
             .is_debug_enabled = _pymem_is_debug_enabled_INIT, \
+            .obj_not_pymalloc = _pymem_obj_not_pymalloc_INIT, \
         }, \
         .obmalloc = _obmalloc_global_state_INIT, \
         .pyhash_state = pyhash_state_INIT, \

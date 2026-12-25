@@ -8,6 +8,7 @@
 #include "pycore_frame.h"         // PyFrameObject
 #include "pycore_interp.h"        // PyInterpreterState.gc
 #include "pycore_interpframe.h"   // _PyFrame_GetCode()
+#include "pycore_object_alloc.h"  // _Py_FREELIST_GC_NEW()
 #include "pycore_pyerrors.h"      // _PyErr_GetRaisedException()
 #include "pycore_pystate.h"       // _PyThreadState_GET()
 #include "pycore_traceback.h"     // EXCEPTION_TB_HEADER
@@ -83,10 +84,7 @@ tb_create_raw(PyTracebackObject *next, PyFrameObject *frame, int lasti,
     assert(next == NULL || PyTraceBack_Check(next));
     assert(frame != NULL);
     assert(PyFrame_Check(frame));
-    tb = _Py_FREELIST_POP(PyTracebackObject, tracebacks);
-    if (tb == NULL) {
-        tb = PyObject_GC_New(PyTracebackObject, &PyTraceBack_Type);
-    }
+    tb = _Py_FREELIST_GC_NEW(PyTracebackObject, tracebacks, &PyTraceBack_Type);
     if (tb != NULL) {
         tb->tb_next = (PyTracebackObject*)Py_XNewRef(next);
         tb->tb_frame = (PyFrameObject*)Py_NewRef(frame);
@@ -239,7 +237,7 @@ tb_dealloc(PyObject *op)
     PyObject_GC_UnTrack(tb);
     Py_XDECREF(tb->tb_next);
     Py_XDECREF(tb->tb_frame);
-    _Py_FREELIST_FREE(tracebacks, tb, PyObject_GC_Del);
+    _Py_FREELIST_GC_DEL(PyTracebackObject, tracebacks, tb);
 }
 
 static int

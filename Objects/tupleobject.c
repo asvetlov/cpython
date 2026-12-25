@@ -8,6 +8,7 @@
 #include "pycore_list.h"          // _Py_memory_repeat()
 #include "pycore_modsupport.h"    // _PyArg_NoKwnames()
 #include "pycore_object.h"        // _PyObject_GC_TRACK()
+#include "pycore_object_alloc.h"  // _Py_FREELIST_GC_NEW()
 #include "pycore_pyerrors.h"      // _PyException_AddNote()
 #include "pycore_stackref.h"      // PyStackRef_AsPyObjectSteal()
 #include "pycore_tuple.h"         // _PyTupleIterObject
@@ -22,6 +23,12 @@ class tuple "PyTupleObject *" "&PyTuple_Type"
 
 
 static inline int maybe_freelist_push(PyTupleObject *);
+
+#ifdef _Py_SIZED_FREELISTS
+// Without the GC head
+#define TUPLE_BYTES(n) \
+    (offsetof(PyTupleObject, ob_item) + (size_t)(n) * sizeof(PyObject *))
+#endif
 
 
 /* Allocate an uninitialized tuple object. Before making it public, following
@@ -44,11 +51,22 @@ tuple_alloc(Py_ssize_t size)
     assert(size != 0);    // The empty tuple is statically allocated.
     Py_ssize_t index = size - 1;
     if (index < PyTuple_MAXSAVESIZE) {
+#ifdef _Py_SIZED_FREELISTS
+        PyTupleObject *op = (PyTupleObject *)_PyObject_GC_NewFixed(
+            &PyTuple_Type, TUPLE_BYTES(size));
+        if (op == NULL) {
+            return NULL;
+        }
+        Py_SET_SIZE(op, size);
+        _PyTuple_RESET_HASH_CACHE(op);
+        return op;
+#else
         PyTupleObject *op = _Py_FREELIST_POP(PyTupleObject, tuples[index]);
         if (op != NULL) {
             _PyTuple_RESET_HASH_CACHE(op);
             return op;
         }
+#endif
     }
     PyTupleObject *result = PyObject_GC_NewVar(PyTupleObject, &PyTuple_Type, size);
     if (result != NULL) {
@@ -78,8 +96,16 @@ PyTuple_New(Py_ssize_t size)
     if (op == NULL) {
         return NULL;
     }
-    for (Py_ssize_t i = 0; i < size; i++) {
-        op->ob_item[i] = NULL;
+    if (size <= PyTuple_MAXSAVESIZE) {
+        // Volatile stores keep GCC from turning the loop into "rep stos",
+        // which is slow to start.
+        PyObject *volatile *items = op->ob_item;
+        for (Py_ssize_t i = 0; i < size; i++) {
+            items[i] = NULL;
+        }
+    }
+    else {
+        memset(op->ob_item, 0, size * sizeof(PyObject *));
     }
     _PyObject_GC_TRACK(op);
     return (PyObject *) op;
@@ -1121,7 +1147,7 @@ tupleiter_dealloc(PyObject *self)
     _PyObject_GC_UNTRACK(it);
     Py_XDECREF(it->it_seq);
     assert(Py_IS_TYPE(self, &PyTupleIter_Type));
-    _Py_FREELIST_FREE(tuple_iters, it, PyObject_GC_Del);
+    _Py_FREELIST_GC_DEL(_PyTupleIterObject, tuple_iters, it);
 }
 
 static int
@@ -1268,11 +1294,10 @@ tuple_iter(PyObject *seq)
         PyErr_BadInternalCall();
         return NULL;
     }
-    _PyTupleIterObject *it = _Py_FREELIST_POP(_PyTupleIterObject, tuple_iters);
+    _PyTupleIterObject *it = _Py_FREELIST_GC_NEW(_PyTupleIterObject,
+                                                 tuple_iters, &PyTupleIter_Type);
     if (it == NULL) {
-        it = PyObject_GC_New(_PyTupleIterObject, &PyTupleIter_Type);
-        if (it == NULL)
-            return NULL;
+        return NULL;
     }
     it->it_index = 0;
     it->it_seq = (PyTupleObject *)Py_NewRef(seq);
@@ -1293,11 +1318,18 @@ maybe_freelist_push(PyTupleObject *op)
     }
     Py_ssize_t index = Py_SIZE(op) - 1;
     if (index < PyTuple_MAXSAVESIZE) {
+#ifdef _Py_SIZED_FREELISTS
+        // Frees op even if its class is full
+        _PyObject_GC_FreeFixed((PyObject *)op, TUPLE_BYTES(Py_SIZE(op)));
+        return 1;
+#else
         return _Py_FREELIST_PUSH(tuples[index], op, Py_tuple_MAXFREELIST);
+#endif
     }
     return 0;
 }
 
+#ifndef _Py_SIZED_FREELISTS
 /* Print summary info about the state of the optimized allocator */
 void
 _PyTuple_DebugMallocStats(FILE *out)
@@ -1312,3 +1344,4 @@ _PyTuple_DebugMallocStats(FILE *out)
         _PyDebugAllocatorStats(out, buf, _Py_FREELIST_SIZE(tuples[i]), size);
     }
 }
+#endif

@@ -14,6 +14,7 @@
 #include "pycore_long.h"          // _PyLong_DigitValue
 #include "pycore_list.h"          // _PyList_GetItemRef
 #include "pycore_object.h"        // _PyObject_GC_TRACK
+#include "pycore_object_alloc.h"  // _PyObject_MallocSized()
 #include "pycore_pymem.h"         // PYMEM_CLEANBYTE
 #include "pycore_strhex.h"        // _Py_strhex_with_sep()
 #include "pycore_unicodeobject.h" // _PyUnicode_FormatLong()
@@ -130,7 +131,7 @@ bytes_alloc(Py_ssize_t size)
     size_t alloc = PyBytesObject_SIZE + size;
 
     /* Inline PyObject_NewVar */
-    PyBytesObject *op = (PyBytesObject *)PyObject_Malloc(alloc);
+    PyBytesObject *op = _PyObject_MallocSized(&PyBytes_Type, alloc);
     if (op == NULL) {
         return PyErr_NoMemory();
     }
@@ -3266,16 +3267,23 @@ _PyBytes_CheckOverflow(PyObject *self, void *addr, const char *type_name)
                              type_name, addr, size);
     }
 }
+#endif
 
 
 static void
 bytes_dealloc(PyObject *op)
 {
     PyBytesObject *self = _PyBytes_CAST(op);
+#ifdef Py_DEBUG
     _PyBytes_CheckOverflow(op, op, "bytes");
-    Py_TYPE(self)->tp_free((PyObject *)self);
-}
 #endif
+    if (PyBytes_CheckExact(op)) {
+        _PyObject_FreeKnown(op, PyBytesObject_SIZE + (size_t)Py_SIZE(op));
+    }
+    else {
+        Py_TYPE(self)->tp_free((PyObject *)self);
+    }
+}
 
 
 PyTypeObject PyBytes_Type = {
@@ -3283,11 +3291,7 @@ PyTypeObject PyBytes_Type = {
     "bytes",
     PyBytesObject_SIZE,
     sizeof(char),
-#ifdef Py_DEBUG
     bytes_dealloc,                              /* tp_dealloc */
-#else
-    0,                                          /* tp_dealloc */
-#endif
     0,                                          /* tp_vectorcall_offset */
     0,                                          /* tp_getattr */
     0,                                          /* tp_setattr */
@@ -3444,7 +3448,8 @@ bytes_resize_inplace(PyObject **pv, Py_ssize_t newsize)
 #endif
     _PyReftracerTrack(v, PyRefTracer_DESTROY);
 
-    PyObject *result = PyObject_Realloc(v, PyBytesObject_SIZE + newsize);
+    size_t alloc = PyBytesObject_SIZE + newsize;
+    PyObject *result = _PyObject_ReallocSized(v, alloc);
     if (result == NULL) {
 #ifdef Py_TRACE_REFS
         _Py_AddToAllObjects(v);
@@ -3917,13 +3922,11 @@ byteswriter_create(Py_ssize_t size, int use_bytearray)
         return NULL;
     }
 
-    PyBytesWriter *writer = _Py_FREELIST_POP_MEM(bytes_writers);
+    PyBytesWriter *writer = (PyBytesWriter *)_Py_FREELIST_MALLOC(
+        bytes_writers, sizeof(PyBytesWriter));
     if (writer == NULL) {
-        writer = (PyBytesWriter *)PyMem_Malloc(sizeof(PyBytesWriter));
-        if (writer == NULL) {
-            PyErr_NoMemory();
-            return NULL;
-        }
+        PyErr_NoMemory();
+        return NULL;
     }
     writer->obj = NULL;
     writer->size = size;
@@ -3979,7 +3982,7 @@ PyBytesWriter_Discard(PyBytesWriter *writer)
 #endif
         Py_DECREF(writer->obj);
     }
-    _Py_FREELIST_FREE(bytes_writers, writer, PyMem_Free);
+    _Py_FREELIST_FREE_MEM(bytes_writers, writer, sizeof(PyBytesWriter));
 }
 
 
@@ -4048,7 +4051,7 @@ byteswriter_finish_with_size(PyBytesWriter *writer, Py_ssize_t final_size)
     }
 
     assert(writer->obj == NULL);
-    _Py_FREELIST_FREE(bytes_writers, writer, PyMem_Free);
+    _Py_FREELIST_FREE_MEM(bytes_writers, writer, sizeof(PyBytesWriter));
     return result;
 
 error:

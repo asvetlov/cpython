@@ -12,6 +12,7 @@
 #include "pycore_list.h"          // _PyList_AppendTakeRef()
 #include "pycore_modsupport.h"    // _PyArg_CheckPositional()
 #include "pycore_object.h"        // _PyObject_GC_UNTRACK()
+#include "pycore_object_alloc.h"  // _PyObject_GC_DelKnown()
 #include "pycore_opcode_metadata.h" // _PyOpcode_Caches
 #include "pycore_optimizer.h"     // _Py_Executors_InvalidateDependency()
 #include "pycore_pystate.h"       // _PyEval_StopTheWorld()
@@ -2152,7 +2153,9 @@ frame_dealloc(PyObject *op)
     _PyInterpreterFrame *frame = (_PyInterpreterFrame *)f->_f_frame_data;
 
     /* Kill all local variables including specials, if we own them */
+    int slots = 0;
     if (f->f_frame == frame && frame->owner == FRAME_OWNED_BY_FRAME_OBJECT) {
+        slots = _PyFrame_NumSlotsForCodeObject(_PyFrame_GetCode(frame));
         PyStackRef_CLEAR(frame->f_executable);
         PyStackRef_CLEAR(frame->f_funcobj);
         Py_CLEAR(frame->f_locals);
@@ -2168,7 +2171,13 @@ frame_dealloc(PyObject *op)
     Py_CLEAR(f->f_extra_locals);
     Py_CLEAR(f->f_locals_cache);
     Py_CLEAR(f->f_overwritten_fast_locals);
-    PyObject_GC_Del(f);
+    if (slots == 0) {
+        PyObject_GC_Del(f);
+        return;
+    }
+    _PyObject_GC_DelKnown(f, offsetof(PyFrameObject, _f_frame_data)
+                             + offsetof(_PyInterpreterFrame, localsplus)
+                             + slots * sizeof(PyObject *));
 }
 
 static int
