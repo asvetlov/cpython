@@ -55,33 +55,6 @@ static void set_allocator_unlocked(PyMemAllocatorDomain, PyMemAllocatorEx *);
 
 /* the default raw allocator (wraps malloc) */
 
-#ifdef USE_ARENA_REGION
-#include <sys/resource.h>         // getrlimit()
-
-static bool
-address_space_is_limited(void)
-{
-    struct rlimit rl;
-    return getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY;
-}
-
-// Called when the system is out of memory. The reserved addresses count against
-// RLIMIT_AS: if there is such a limit, release them for another try. Returns
-// true also if they are released already: another thread may have done it after
-// the failure.
-static Py_NO_INLINE bool
-release_region_under_limit(void)
-{
-    int saved_errno = errno;
-    bool limited = address_space_is_limited();
-    if (limited) {
-        _PyMem_ReleaseArenaRegion();
-    }
-    errno = saved_errno;
-    return limited;
-}
-#endif
-
 void *
 _PyMem_RawMalloc(void *Py_UNUSED(ctx), size_t size)
 {
@@ -91,13 +64,7 @@ _PyMem_RawMalloc(void *Py_UNUSED(ctx), size_t size)
        To solve these problems, allocate an extra byte. */
     if (size == 0)
         size = 1;
-    void *ptr = malloc(size);
-#ifdef USE_ARENA_REGION
-    if (ptr == NULL && release_region_under_limit()) {
-        ptr = malloc(size);
-    }
-#endif
-    return ptr;
+    return malloc(size);
 }
 
 void *
@@ -111,13 +78,7 @@ _PyMem_RawCalloc(void *Py_UNUSED(ctx), size_t nelem, size_t elsize)
         nelem = 1;
         elsize = 1;
     }
-    void *ptr = calloc(nelem, elsize);
-#ifdef USE_ARENA_REGION
-    if (ptr == NULL && release_region_under_limit()) {
-        ptr = calloc(nelem, elsize);
-    }
-#endif
-    return ptr;
+    return calloc(nelem, elsize);
 }
 
 void *
@@ -125,13 +86,7 @@ _PyMem_RawRealloc(void *Py_UNUSED(ctx), void *ptr, size_t size)
 {
     if (size == 0)
         size = 1;
-    void *new_ptr = realloc(ptr, size);
-#ifdef USE_ARENA_REGION
-    if (new_ptr == NULL && release_region_under_limit()) {
-        new_ptr = realloc(ptr, size);
-    }
-#endif
-    return new_ptr;
+    return realloc(ptr, size);
 }
 
 void
@@ -743,12 +698,6 @@ _PyMem_ArenaAlloc(void *Py_UNUSED(ctx), size_t size)
 #  endif
     ptr = mmap(NULL, size, PROT_READ|PROT_WRITE,
                MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
-#ifdef USE_ARENA_REGION
-    if (ptr == MAP_FAILED && release_region_under_limit()) {
-        ptr = mmap(NULL, size, PROT_READ|PROT_WRITE,
-                   MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
-    }
-#endif
     if (ptr == MAP_FAILED)
         return NULL;
     assert(ptr != NULL);
@@ -2205,12 +2154,14 @@ arena_map_is_used(OMState *state, pymem_block *p)
 #endif /* WITH_PYMALLOC_RADIX_TREE */
 
 #ifdef USE_ARENA_REGION
+#include <sys/resource.h>         // getrlimit()
+
 // Only used by the main obmalloc state.
 static struct {
-    // The state's GIL is not enough: threads without one may release the region.
-    // They are the only ones to compete for the mutex with the GIL's owner, who
-    // must not wait for it: after fork() in another thread, nobody unlocks it
-    // before _PyMem_ArenaRegionAfterFork().
+    // The state's GIL is not enough: interpreters with their own GIL may release
+    // the region. They are the only ones to compete for the mutex with the
+    // GIL's owner, who must not wait for it: after fork() in another thread,
+    // nobody unlocks it before _PyMem_ArenaRegionAfterFork().
     PyMutex mutex;
     bool reserved;              // whether reserving was tried
     uintptr_t start, end;       // of the reserved addresses
@@ -2243,7 +2194,9 @@ static void
 arena_region_reserve(OMState *state)
 {
     arena_region.reserved = true;
-    if (address_space_is_limited()) {
+    // The reserved addresses would count against the limit
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
         return;
     }
     // Room to align it to the arena size
@@ -2282,7 +2235,6 @@ void
 _PyMem_ReleaseArenaRegion(void)
 {
     OMState *state = &obmalloc_state_main;
-    // May be called without a thread state
     PyMutex_LockFlags(&arena_region.mutex, _Py_LOCK_DONT_DETACH);
     if (_Py_atomic_load_uintptr_relaxed(&state->usage.region_size) != 0) {
         // Before unmapping: the addresses may be reused at once. This single
