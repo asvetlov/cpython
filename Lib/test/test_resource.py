@@ -244,7 +244,9 @@ class ResourceTest(unittest.TestCase):
         script_helper.assert_python_ok('-c', code)
 
 
-@unittest.skipUnless(sys.platform == 'linux', 'Linux only')
+# Other systems may ignore the limit, or map more than it at startup (macOS)
+@unittest.skipUnless(sys.platform.startswith(('linux', 'freebsd')),
+                     'Linux and FreeBSD only')
 @unittest.skipUnless(sys.maxsize > 2**32, 'requires a 64-bit build')
 @unittest.skipIf(support.check_sanitizer(address=True, memory=True, thread=True),
                  'sanitizers reserve a lot of address space')
@@ -276,11 +278,10 @@ class AddressSpaceLimitTests(unittest.TestCase):
                                        LC_ALL='C')
 
     def test_set_limit(self):
-        for call in (
-            'resource.setrlimit(',
-            'resource.prlimit(0, ',
-            'resource.prlimit(os.getpid(), ',
-        ):
+        calls = ['resource.setrlimit(']
+        if hasattr(resource, 'prlimit'):
+            calls += ['resource.prlimit(0, ', 'resource.prlimit(os.getpid(), ']
+        for call in calls:
             with self.subTest(call=call):
                 self.check(f"""
                     {call}resource.RLIMIT_AS, (512 * MiB, hard))
@@ -291,6 +292,7 @@ class AddressSpaceLimitTests(unittest.TestCase):
                     blocks = [bytes(100) for i in range(200_000)]
                 """)
 
+    @unittest.skipUnless(hasattr(resource, 'prlimit'), 'no prlimit')
     def test_set_limit_by_thread_id(self):
         self.check("""
             def set_limit():
@@ -305,6 +307,7 @@ class AddressSpaceLimitTests(unittest.TestCase):
             assert done
         """)
 
+    @unittest.skipUnless(hasattr(resource, 'prlimit'), 'no prlimit')
     def test_set_limit_from_outside(self):
         # Python doesn't notice the limit, but must give up the addresses when
         # it can't free an arena
@@ -395,6 +398,7 @@ class AddressSpaceLimitTests(unittest.TestCase):
                         interp.close()
                 """)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'needs /proc/self/statm')
     def test_closed_interpreters(self):
         # They must give their addresses back
         import_helper.import_module('_interpreters')
