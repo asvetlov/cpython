@@ -2224,6 +2224,7 @@ arena_region_commit(void *arena)
 #ifdef MADV_HUGEPAGE
     (void)madvise(arena, ARENA_SIZE, MADV_HUGEPAGE);
 #endif
+    (void)_PyAnnotateMemoryMap(arena, ARENA_SIZE, "cpython:pymalloc");
     return true;
 }
 
