@@ -439,6 +439,75 @@ class AsDoneTests(BaseTests):
         self.assertTrue(got[2].cancelled())
         self.assertEqual(asyncio.current_task().cancelling(), 0)
 
+    async def test_create_task_while_iterating(self):
+        # Each child leads to more children, like the pages of a web site.
+        links = {0: [1, 2], 1: [3], 2: [4, 5], 3: [], 4: [], 5: []}
+        got = []
+        async with asyncio.as_done(value(0)) as done_tasks:
+            async for task in done_tasks:
+                got.append(task.result())
+                for n in links[task.result()]:
+                    done_tasks.create_task(value(n))
+        self.assertEqual(sorted(got), [0, 1, 2, 3, 4, 5])
+
+    async def test_create_task_returns_yielded_task(self):
+        async with asyncio.as_done() as done_tasks:
+            created = done_tasks.create_task(value(1), name='child')
+            self.assertEqual(created.get_name(), 'child')
+            self.assertEqual(repr(done_tasks),
+                             '<AsDone [entered] remaining=1>')
+            self.assertEqual([task async for task in done_tasks], [created])
+
+    async def test_create_task_after_iteration_ended(self):
+        async with asyncio.as_done(value(1)) as done_tasks:
+            self.assertEqual([t.result() async for t in done_tasks], [1])
+            done_tasks.create_task(value(2))
+            self.assertEqual([t.result() async for t in done_tasks], [2])
+
+    async def test_create_task_from_child(self):
+        async def parent():
+            await asyncio.sleep(0)
+            done_tasks.create_task(value(2))
+            return 1
+
+        async with asyncio.as_done() as done_tasks:
+            done_tasks.create_task(parent())
+            self.assertEqual([t.result() async for t in done_tasks], [1, 2])
+
+    async def test_create_task_failure_stays_in_task(self):
+        async with asyncio.as_done(value(1)) as done_tasks:
+            await anext(done_tasks)
+            done_tasks.create_task(fail(MyExc()))
+            done_tasks.create_task(cancelled())
+            done = [task async for task in done_tasks]
+        self.assertEqual(len(done), 2)
+        for task in done:
+            if not task.cancelled():
+                self.assertIsInstance(task.exception(), MyExc)
+        self.assertEqual(sum(task.cancelled() for task in done), 1)
+
+    async def test_create_task_cancelled_on_exit(self):
+        async with asyncio.as_done() as done_tasks:
+            task = done_tasks.create_task(value(1, 10))
+        self.assertTrue(task.cancelled())
+
+    async def test_create_task_misuse(self):
+        def check(msg):
+            coro = value(2)
+            with self.assertRaisesRegex(RuntimeError, msg):
+                cm.create_task(coro)
+            self.assertEqual(inspect.getcoroutinestate(coro),
+                             inspect.CORO_CLOSED)
+
+        cm = asyncio.as_done(value(1, 10))
+        check('not been entered')
+        async with cm as done_tasks:
+            done_tasks.cancel()
+            check('shutting down')
+            # The failed call doesn't leave iteration waiting for a child.
+            self.assertEqual(len([task async for task in done_tasks]), 1)
+        check('finished')
+
     async def test_repr(self):
         cm = asyncio.as_done(value(1), value(2, delay=3600))
         self.assertEqual(repr(cm), '<AsDone [created] remaining=2>')

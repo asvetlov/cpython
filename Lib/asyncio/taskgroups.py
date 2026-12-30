@@ -562,14 +562,42 @@ class AsDone:
             exc = None
             parent_task = None
 
+    def create_task(self, coro, **kwargs):
+        """Create one more child task and return it.
+
+        Similar to `asyncio.create_task`.  The task is yielded when it is
+        done, like the others.  Children can be added from the block or
+        from another child, even after iteration has ended: a new
+        "async for" then yields them.
+        """
+        if self._group is None:
+            msg = 'as_done() has not been entered'
+        elif self._exited:
+            msg = 'as_done() is finished'
+        elif self._group._aborting:
+            msg = 'as_done() is shutting down'
+        else:
+            msg = None
+        if msg is not None:
+            coro.close()
+            raise RuntimeError(msg)
+        task = self._group.create_task(coro, **kwargs)
+        self._remaining += 1
+        task.add_done_callback(self._on_done)
+        try:
+            return task
+        finally:
+            # Prevent a reference cycle, like TaskGroup.create_task().
+            del task
+
     def cancel(self):
         """Cancel the children that are still running.
 
         Unlike TaskGroup.cancel(), the task running the block is not
         cancelled.  Iteration goes on until every child is done, so
         results that arrive late, and the cancelled tasks, are still
-        yielded and can be cleaned up.  Calling it again, or after
-        the block has exited, does nothing.
+        yielded and can be cleaned up.  No more children can be added.
+        Calling it again, or after the block has exited, does nothing.
         """
         if self._group is None:
             raise RuntimeError('as_done() has not been entered')
@@ -626,6 +654,9 @@ def as_done(*coros):
         async with asyncio.as_done(coro1, coro2) as done_tasks:
             async for task in done_tasks:
                 ...
+
+    Iteration stops when every child has been yielded, including those
+    added meanwhile by done_tasks.create_task().
 
     A child's exception or cancellation stays in its task and is never
     raised here.  Leaving the block, for any reason, cancels the
