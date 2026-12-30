@@ -2,7 +2,7 @@
 # license: PSFL.
 
 
-__all__ = ("TaskGroup", "AsDone", "all_done", "all_of", "any_of", "as_done")
+__all__ = ("TaskGroup", "TaskBag", "all_done", "all_of", "any_of", "as_done")
 
 import collections
 import functools
@@ -480,7 +480,7 @@ async def any_of(*coros):
         errors = None
 
 
-class AsDone:
+class TaskBag:
     """Asynchronous context manager and iterator returned by as_done().
 
     Use `as_done()` rather than instantiating this class directly.
@@ -512,7 +512,7 @@ class AsDone:
         if self._done:
             info.append(f'ready={len(self._done)}')
         info_str = ' '.join(info)
-        return f'<AsDone [{state}]{info_str}>'
+        return f'<TaskBag [{state}]{info_str}>'
 
     async def __aenter__(self):
         if self._group is not None or self._exited:
@@ -664,4 +664,4 @@ def as_done(*coros):
     see every result, for example to close the losers of a race, call
     done_tasks.cancel() and keep iterating.
     """
-    return AsDone(coros)
+    return TaskBag(coros)

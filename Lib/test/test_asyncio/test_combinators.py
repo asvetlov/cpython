@@ -399,7 +399,7 @@ class AsDoneTests(BaseTests):
 
     async def test_misuse(self):
         cm = asyncio.as_done(value(1))
-        self.assertIsInstance(cm, asyncio.AsDone)
+        self.assertIsInstance(cm, asyncio.TaskBag)
         async with cm as done_tasks:
             with self.assertRaises(RuntimeError):
                 async with cm:
@@ -455,7 +455,7 @@ class AsDoneTests(BaseTests):
             created = done_tasks.create_task(value(1), name='child')
             self.assertEqual(created.get_name(), 'child')
             self.assertEqual(repr(done_tasks),
-                             '<AsDone [entered] remaining=1>')
+                             '<TaskBag [entered] remaining=1>')
             self.assertEqual([task async for task in done_tasks], [created])
 
     async def test_create_task_after_iteration_ended(self):
@@ -510,20 +510,20 @@ class AsDoneTests(BaseTests):
 
     async def test_repr(self):
         cm = asyncio.as_done(value(1), value(2, delay=3600))
-        self.assertEqual(repr(cm), '<AsDone [created] remaining=2>')
+        self.assertEqual(repr(cm), '<TaskBag [created] remaining=2>')
         async with cm as done_tasks:
-            self.assertEqual(repr(cm), '<AsDone [entered] remaining=2>')
+            self.assertEqual(repr(cm), '<TaskBag [entered] remaining=2>')
             # Let the first child finish, however slow the machine is.
             async with asyncio.timeout(10):
                 while 'ready' not in repr(cm):
                     await asyncio.sleep(0)
             self.assertEqual(repr(cm),
-                             '<AsDone [entered] remaining=2 ready=1>')
+                             '<TaskBag [entered] remaining=2 ready=1>')
             await anext(done_tasks)
-            self.assertEqual(repr(cm), '<AsDone [entered] remaining=1>')
+            self.assertEqual(repr(cm), '<TaskBag [entered] remaining=1>')
             done_tasks.cancel()
-            self.assertEqual(repr(cm), '<AsDone [cancelling] remaining=1>')
-        self.assertEqual(repr(cm), '<AsDone [exited] remaining=1>')
+            self.assertEqual(repr(cm), '<TaskBag [cancelling] remaining=1>')
+        self.assertEqual(repr(cm), '<TaskBag [exited] remaining=1>')
 
     async def test_cancel_is_idempotent(self):
         cm = asyncio.as_done(value(1))
