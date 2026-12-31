@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import inspect
+import typing
 import unittest
 import weakref
 from test.support import disable_gc
@@ -507,6 +508,11 @@ class AsDoneTests(BaseTests):
             # The failed call doesn't leave iteration waiting for a child.
             self.assertEqual(len([task async for task in done_tasks]), 1)
         check('finished')
+
+    async def test_generic_alias(self):
+        alias = asyncio.TaskBag[int]
+        self.assertIs(typing.get_origin(alias), asyncio.TaskBag)
+        self.assertEqual(typing.get_args(alias), (int,))
 
     async def test_repr(self):
         cm = asyncio.as_done(value(1), value(2, delay=3600))

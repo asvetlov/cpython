@@ -6,6 +6,7 @@ __all__ = ("TaskGroup", "TaskBag", "all_done", "all_of", "any_of", "as_done")
 
 import collections
 import functools
+from types import GenericAlias
 
 from . import coroutines
 from . import events
@@ -498,6 +499,8 @@ class TaskBag:
         self._done = collections.deque()
         self._waiter = None
         self._remaining = len(coros)
+
+    __class_getitem__ = classmethod(GenericAlias)
 
     def __repr__(self):
         if self._exited:
