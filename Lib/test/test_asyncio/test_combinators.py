@@ -634,6 +634,126 @@ class AsDoneTests(BaseTests):
         # The error propagates, and the next await is cancelled.
         await self.check_cancelled_during_exit(body, MyExc)
 
+    async def test_cancelled_before_error(self):
+        async def body():
+            async with asyncio.as_done(value(1, 10)) as done_tasks:
+                try:
+                    await anext(done_tasks)
+                finally:
+                    raise MyExc
+
+        # The error replaces CancelledError, but the cancellation isn't lost.
+        await self.check_cancelled_during_exit(body, MyExc)
+
+    async def test_cancelled_before_entering(self):
+        # The request is still to be delivered when the block is entered.
+        async def run():
+            asyncio.current_task().cancel()
+            with self.assertRaises(MyExc):
+                async with asyncio.as_done(value(1, 10)) as done_tasks:
+                    try:
+                        await anext(done_tasks)
+                    finally:
+                        raise MyExc
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.sleep(0)
+            self.assertEqual(asyncio.current_task().cancelling(), 1)
+
+        await asyncio.create_task(run())
+
+    async def test_error_in_cleanup_of_cancelled_task(self):
+        # A cancellation delivered before entering the block
+        # must not be delivered again.
+        async def run():
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                with self.assertRaises(MyExc):
+                    async with asyncio.as_done(value(1, 10)):
+                        raise MyExc
+                await asyncio.sleep(0)
+                return 'cleaned up'
+
+        waiter = asyncio.create_task(run())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        self.assertEqual(await waiter, 'cleaned up')
+
+    async def test_uncancelled_during_exit(self):
+        async def child():
+            try:
+                await asyncio.sleep(10)
+            finally:
+                await cleanup.wait()
+
+        async def run():
+            with self.assertRaises(MyExc):
+                async with asyncio.as_done(child()):
+                    await asyncio.sleep(0)
+                    leaving.set()
+                    raise MyExc
+            await asyncio.sleep(0)
+            return 'not cancelled'
+
+        cleanup = asyncio.Event()
+        leaving = asyncio.Event()
+        waiter = asyncio.create_task(run())
+        await leaving.wait()
+        waiter.cancel()
+        await asyncio.sleep(0)
+        waiter.uncancel()
+        cleanup.set()
+        self.assertEqual(await waiter, 'not cancelled')
+
+    async def generator(self):
+        async with asyncio.as_done(value(0), slow_cleanup()) as done_tasks:
+            async for task in done_tasks:
+                yield task.result()
+
+    async def test_cancelled_while_closing_generator(self):
+        # One task enters the block, another one leaves it.
+        async def close():
+            if cancel_before:
+                asyncio.current_task().cancel()
+            await gen.aclose()
+            await asyncio.sleep(0)
+
+        this = asyncio.current_task()
+        for cancel_before in False, True:
+            with self.subTest(cancel_before=cancel_before):
+                gen = self.generator()
+                await anext(gen)
+                closer = asyncio.create_task(close())
+                await asyncio.sleep(0.01)
+                if not cancel_before:
+                    closer.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await closer
+                self.assertEqual(closer.cancelling(), 1)
+                self.assertEqual(this.cancelling(), 0)
+
+    async def test_close_generator_in_cancelled_task(self):
+        # CancelledError is propagating already, don't raise it again.
+        async def run():
+            gen = self.generator()
+            await anext(gen)
+            entered.set()
+            try:
+                await asyncio.sleep(10)
+            finally:
+                await gen.aclose()
+                await asyncio.sleep(0)
+                closed.append(True)
+
+        closed = []
+        entered = asyncio.Event()
+        waiter = asyncio.create_task(run())
+        await entered.wait()
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        self.assertEqual(closed, [True])
+
     async def test_timeout_during_exit(self):
         with self.assertRaises(TimeoutError):
             async with asyncio.timeout(0.01):

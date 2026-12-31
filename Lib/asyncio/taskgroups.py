@@ -393,6 +393,16 @@ def _check_coros(func, coros):
         raise TypeError(f'{func}() expects coroutines, not {", ".join(bad)}')
 
 
+def _delivered_cancellations(task):
+    # How many of the task's cancellation requests it has already received.
+    count = task.cancelling()
+    if count and getattr(task, '_must_cancel', True):
+        # The last one is still to be delivered.  Assume the same
+        # if a custom task can't tell.
+        count -= 1
+    return count
+
+
 def _create_children(group, coros):
     children = []
     try:
@@ -495,6 +505,7 @@ class TaskBag:
         _check_coros('as_done', coros)
         self._coros = coros
         self._group = None
+        self._cancelling = 0
         self._exited = False
         self._done = collections.deque()
         self._waiter = None
@@ -525,6 +536,7 @@ class TaskBag:
         group = TaskGroup()
         group._keep_child_errors = True
         await group.__aenter__()
+        self._cancelling = _delivered_cancellations(group._parent_task)
         self._group = group
         coros, self._coros = self._coros, None
         try:
@@ -548,24 +560,39 @@ class TaskBag:
         # Leaving the block, by break or otherwise, cancels what is left.
         if not group._aborting:
             group._abort()
-        parent_task = group._parent_task
+        # Not always the task that entered the block: an asynchronous
+        # generator can be closed by another task.
+        task = tasks.current_task(group._loop)
         try:
             if et is None or issubclass(et, exceptions.CancelledError):
                 return await group.__aexit__(et, exc, None)
             # Children's errors stay in their tasks, so an error from the
             # block is the only one to report: raise it as is, not grouped.
+            if task is None:
+                cancelling = 0
+            elif (task is group._parent_task
+                  and not issubclass(et, GeneratorExit)):
+                cancelling = self._cancelling
+            else:
+                # Cancellations received before closing the generator
+                # are not ours to repeat.
+                cancelling = _delivered_cancellations(task)
             try:
                 await group.__aexit__(None, None, None)
             except exceptions.CancelledError:
-                # The error from the block has priority.  Like TaskGroup,
-                # re-cancel the task, keeping the cancel count stable.
-                parent_task.uncancel()
-                parent_task.cancel()
+                pass
+            if task is not None and task.cancelling() > cancelling:
+                # The error from the block has priority over a cancellation
+                # received inside the block or while leaving it.  Like
+                # TaskGroup, re-cancel the task, keeping the cancel count
+                # stable.
+                task.uncancel()
+                task.cancel()
             return False
         finally:
             # Prevent reference cycles through the traceback, like TaskGroup.
             exc = None
-            parent_task = None
+            task = None
 
     def create_task(self, coro, **kwargs):
         """Create one more child task and return it.
