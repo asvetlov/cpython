@@ -65,10 +65,10 @@ class AllOfTests(BaseTests):
 
     async def test_results_in_argument_order(self):
         res = await asyncio.all_of(value(1, 0.02), value(2), value(3, 0.01))
-        self.assertEqual(res, [1, 2, 3])
+        self.assertEqual(res, (1, 2, 3))
 
     async def test_empty(self):
-        self.assertEqual(await asyncio.all_of(), [])
+        self.assertEqual(await asyncio.all_of(), ())
 
     async def test_failure_cancels_siblings(self):
         slow = await self.started(value(1, 10))
@@ -214,7 +214,7 @@ class AllDoneTests(BaseTests):
         self.assertTrue(self.children[0].cancelled())
 
     async def test_empty(self):
-        self.assertEqual(await asyncio.all_done(), [])
+        self.assertEqual(await asyncio.all_done(), ())
 
 
 class AnyOfTests(BaseTests):

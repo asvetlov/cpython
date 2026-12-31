@@ -406,7 +406,9 @@ def _create_children(group, coros):
 
 
 async def all_of(*coros):
-    """Run coroutines concurrently and return their results in order.
+    """Run coroutines concurrently and return a tuple of their results.
+
+    The results are in argument order.
 
     The first failure cancels the others; once all of them are done,
     the failures are raised as an ExceptionGroup.  A child cancelled
@@ -419,23 +421,23 @@ async def all_of(*coros):
     group._child_cancel_fails = True
     async with group:
         children = _create_children(group, coros)
-    return [task.result() for task in children]
+    return tuple([task.result() for task in children])
 
 
 async def all_done(*coros):
     """Run coroutines concurrently until all of them are done.
 
-    Return the finished tasks in argument order.  A child's exception
-    or cancellation stays in its task and is never raised here.  If the
-    awaiting task is cancelled, the children are cancelled and awaited
-    first.  In that case their exceptions are discarded.
+    Return a tuple of the finished tasks in argument order.  A child's
+    exception or cancellation stays in its task and is never raised
+    here.  If the awaiting task is cancelled, the children are cancelled
+    and awaited first.  In that case their exceptions are discarded.
     """
     _check_coros('all_done', coros)
     group = TaskGroup()
     group._keep_child_errors = True
     async with group:
         children = _create_children(group, coros)
-    return children
+    return tuple(children)
 
 
 def _any_of_done(group, winners, task):
