@@ -456,7 +456,7 @@ class AsDoneTests(BaseTests):
             created = done_tasks.create_task(value(1), name='child')
             self.assertEqual(created.get_name(), 'child')
             self.assertEqual(repr(done_tasks),
-                             '<TaskBag [entered] remaining=1>')
+                             '<TaskBag tasks=1 entered>')
             self.assertEqual([task async for task in done_tasks], [created])
 
     async def test_create_task_after_iteration_ended(self):
@@ -510,26 +510,28 @@ class AsDoneTests(BaseTests):
         check('finished')
 
     async def test_generic_alias(self):
-        alias = asyncio.TaskBag[int]
-        self.assertIs(typing.get_origin(alias), asyncio.TaskBag)
-        self.assertEqual(typing.get_args(alias), (int,))
+        for cls in asyncio.TaskScope, asyncio.TaskBag:
+            with self.subTest(cls=cls):
+                alias = cls[int]
+                self.assertIs(typing.get_origin(alias), cls)
+                self.assertEqual(typing.get_args(alias), (int,))
 
     async def test_repr(self):
         cm = asyncio.as_done(value(1), value(2, delay=3600))
-        self.assertEqual(repr(cm), '<TaskBag [created] remaining=2>')
+        self.assertEqual(repr(cm), '<TaskBag coros=2>')
         async with cm as done_tasks:
-            self.assertEqual(repr(cm), '<TaskBag [entered] remaining=2>')
+            self.assertEqual(repr(cm), '<TaskBag tasks=2 entered>')
             # Let the first child finish, however slow the machine is.
             async with asyncio.timeout(10):
                 while 'ready' not in repr(cm):
                     await asyncio.sleep(0)
             self.assertEqual(repr(cm),
-                             '<TaskBag [entered] remaining=2 ready=1>')
+                             '<TaskBag ready=1 tasks=1 entered>')
             await anext(done_tasks)
-            self.assertEqual(repr(cm), '<TaskBag [entered] remaining=1>')
+            self.assertEqual(repr(cm), '<TaskBag tasks=1 entered>')
             done_tasks.cancel()
-            self.assertEqual(repr(cm), '<TaskBag [cancelling] remaining=1>')
-        self.assertEqual(repr(cm), '<TaskBag [exited] remaining=1>')
+            self.assertEqual(repr(cm), '<TaskBag tasks=1 cancelling>')
+        self.assertEqual(repr(cm), '<TaskBag exited>')
 
     async def test_cancel_is_idempotent(self):
         cm = asyncio.as_done(value(1))
@@ -781,6 +783,29 @@ class AsDoneTests(BaseTests):
                     ref = weakref.ref(e if e.__cause__ is None
                                       else e.__cause__)
                 self.assertIsNone(ref())
+
+
+class TaskScopeTests(unittest.IsolatedAsyncioTestCase):
+
+    async def test_abstract(self):
+        with self.assertRaisesRegex(TypeError, 'abstract'):
+            asyncio.TaskScope()
+
+    async def test_common_interface(self):
+        def spawn(scope):
+            self.assertIsInstance(scope, asyncio.TaskScope)
+            return scope.create_task(value(1))
+
+        for factory in asyncio.TaskGroup, asyncio.as_done:
+            with self.subTest(factory=factory):
+                async with factory() as scope:
+                    self.assertEqual(await spawn(scope), 1)
+                async with factory() as scope:
+                    task = scope.create_task(value(1, 10))
+                    scope.cancel()
+                self.assertTrue(task.cancelled())
+
+        self.assertNotIsInstance(asyncio.as_done(), asyncio.TaskGroup)
 
 
 class AllOfLazyTests(AllOfTests, unittest.IsolatedAsyncioTestCase):
