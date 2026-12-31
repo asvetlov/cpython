@@ -6,7 +6,6 @@ __all__ = ("TaskScope", "TaskGroup", "TaskBag",
            "all_done", "all_of", "any_of", "as_done")
 
 import collections
-import functools
 from types import GenericAlias
 
 from . import coroutines
@@ -203,8 +202,8 @@ class TaskScope:
                 # gh-155433: the remaining cancellation is not ours, don't drop it
                 propagate_cancellation_error = pending_cancellation_error
         elif et is None and propagate_cancellation_error is None:
-            # any_of() and TaskBag abort the scope without cancelling the
-            # parent task, so a cancellation that arrived later is not ours.
+            # TaskBag aborts the scope without cancelling the parent task,
+            # so a cancellation that arrived later is not ours.
             propagate_cancellation_error = pending_cancellation_error
 
         # Propagate CancelledError if there is one, except if there
@@ -476,7 +475,7 @@ class _AllOfGroup(TaskGroup):
 
 
 class _ChildrenScope(TaskScope):
-    # Used by all_done() and any_of(), which look at the tasks themselves.
+    # Used by all_done(), which returns the tasks.
     pass
 
 
@@ -524,16 +523,6 @@ async def all_done(*coros):
     return tuple(children)
 
 
-def _any_of_done(group, winners, task):
-    if not winners and not task.cancelled() and task.exception() is None:
-        winners.append(task)
-        # Don't use group.cancel(): it also cancels the awaiting task,
-        # and if that task is already being cancelled the group
-        # re-raises CancelledError and loses the winner.
-        if not group._aborting:
-            group._abort()
-
-
 async def any_of(*coros):
     """Return (index, result) of the first coroutine to succeed.
 
@@ -546,15 +535,15 @@ async def any_of(*coros):
     _check_coros('any_of', coros)
     if not coros:
         raise ValueError('any_of() requires at least one coroutine')
-    winners = []  # the first child to succeed, if any
-    async with _ChildrenScope() as group:
-        children = _create_children(group, coros)
-        on_done = functools.partial(_any_of_done, group, winners)
-        for task in children:
-            task.add_done_callback(on_done)
-        del task
-    if winners:
-        return children.index(winners[0]), winners[0].result()
+    async with TaskBag(()) as done_tasks:
+        children = _create_children(done_tasks, coros)
+        async for task in done_tasks:
+            if not task.cancelled() and task.exception() is None:
+                break
+        else:
+            task = None
+    if task is not None:
+        return children.index(task), task.result()
     errors = [_child_cancelled_error(t) if t.cancelled()
               else t.exception()
               for t in children]
