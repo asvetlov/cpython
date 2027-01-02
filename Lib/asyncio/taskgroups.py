@@ -373,6 +373,9 @@ class TaskGroup(TaskScope):
     The exceptions are then combined and raised as an `ExceptionGroup`.
     """
 
+    # Note: the class is logically final, it is not intended for inheritance
+    # outside of this module.  Subclassing is not forbidden explicitly.
+
     def _child_error(self, task):
         return None if task.cancelled() else task.exception()
 
