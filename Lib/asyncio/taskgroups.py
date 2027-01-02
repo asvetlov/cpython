@@ -483,7 +483,17 @@ def _create_children(group, coros):
     children = []
     try:
         for coro in coros:
-            children.append(group.create_task(coro))
+            if group._aborting:
+                # An eager child has cancelled the TaskBag.  The rest are
+                # cancelled before they start, but still yielded.
+                child = group._loop.create_task(coro, eager_start=False)
+                futures.future_add_to_awaited_by(child, group._parent_task)
+                group._tasks.add(child)
+                child.add_done_callback(group._on_task_done)
+                child.cancel()
+            else:
+                child = group.create_task(coro)
+            children.append(child)
     except BaseException:
         # Close the coroutines that didn't become tasks.
         for coro in coros[len(children):]:

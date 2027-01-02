@@ -545,6 +545,27 @@ class AsDoneTests(BaseTests):
         # An eager child may have finished before cancel() was called.
         self.assertTrue(task.cancelled() or task.result() == 1)
 
+    async def test_child_cancels_before_first_await(self):
+        # An eager child runs while the others are not created yet.
+        started = []
+
+        async def first():
+            cm.cancel()
+            return 1
+
+        async def other():
+            started.append(asyncio.current_task())
+
+        cm = asyncio.as_done(first(), other(), other())
+        async with cm as done_tasks:
+            done = [task async for task in done_tasks]
+        self.assertEqual(len(done), 3)
+        self.assertEqual(sum(task.cancelled() for task in done),
+                         2 if self.eager else 3)
+        if self.eager:
+            self.assertEqual(done[0].result(), 1)
+        self.assertEqual(started, [])
+
     async def test_concurrent_iteration(self):
         async with asyncio.as_done(value(1, 0.01)) as done_tasks:
             first = asyncio.create_task(anext(done_tasks))
