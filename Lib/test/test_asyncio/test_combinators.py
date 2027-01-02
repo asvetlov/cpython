@@ -576,13 +576,32 @@ class AsDoneTests(BaseTests):
                 self.assertEqual((await first).result(), 1)
 
     async def test_iterate_after_cancelling_reader(self):
-        async with asyncio.as_done(value(1, 0.01)) as done_tasks:
-            reader = asyncio.create_task(anext(done_tasks))
-            await asyncio.sleep(0)
-            reader.cancel()
-            task = await anext(done_tasks)
-            self.assertEqual(task.result(), 1)
-            self.assertTrue(reader.cancelled())
+        # A cancelled reader must finish before another one can start,
+        # whether or not a child is done when it is cancelled.
+        for ready in False, True:
+            with self.subTest(ready=ready):
+                gate = asyncio.Event()
+
+                async def child():
+                    await gate.wait()
+                    return 1
+
+                async with asyncio.as_done(child()) as done_tasks:
+                    reader = asyncio.create_task(anext(done_tasks))
+                    await asyncio.sleep(0)
+                    if ready:
+                        gate.set()
+                        while 'ready' not in repr(done_tasks):
+                            await asyncio.sleep(0)
+                    self.assertFalse(reader.done())
+                    reader.cancel()
+                    with self.assertRaisesRegex(RuntimeError, 'already'):
+                        await anext(done_tasks)
+                    await asyncio.wait([reader])
+                    self.assertTrue(reader.cancelled())
+                    gate.set()
+                    task = await anext(done_tasks)
+                    self.assertEqual(task.result(), 1)
 
     async def test_reader_in_other_task_fails_on_exit(self):
         async with asyncio.as_done(value(1, 10)) as done_tasks:

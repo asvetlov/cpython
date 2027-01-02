@@ -635,20 +635,20 @@ class TaskBag(TaskScope):
             for coro in coros:
                 coro.close()
         self._check_active()
-        # A cancelled waiter belongs to a task that is no longer iterating.
-        if self._waiter is not None and not self._waiter.cancelled():
+        # A cancelled reader counts until it finishes: whether its waiter is
+        # cancelled too depends on timing.
+        if self._waiter is not None:
             raise RuntimeError('as_done() is already being iterated')
         if not self._done:
             if not self._tasks:
                 raise StopAsyncIteration
             # Keep the waiter until this task resumes, so that nobody else
             # can take the result that wakes it.
-            self._waiter = waiter = self._loop.create_future()
+            self._waiter = self._loop.create_future()
             try:
-                await waiter
+                await self._waiter
             finally:
-                if self._waiter is waiter:
-                    self._waiter = None
+                self._waiter = None
             # The block may have exited in the meantime.
             self._check_active()
         return self._done.popleft()
